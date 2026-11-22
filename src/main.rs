@@ -140,8 +140,8 @@ enum Mode {
     Pick(Vec<(String, String)>, ListState),
     /// Typing a printer's address when none were found on the network.
     Address(String),
-    /// Page selector: one checkbox per page of the first file.
-    Pages(Vec<bool>, ListState),
+    /// Page selector: one checkbox per page of the first file, with optional visual-select anchor.
+    Pages { on: Vec<bool>, state: ListState, visual: Option<usize> },
     /// Manual duplex: `job` is the front job while it is still printing, `steps` the flip
     /// instructions shown after it, `back` the back-side job and its page count, `files[next..]`
     /// the files still to print, `use_range` whether `app.pages` applies.
@@ -160,6 +160,8 @@ struct App {
     backend: Option<&'static str>,
     printers: Vec<String>,
     labels: Vec<String>,
+    printer_pref: String,
+    loading: Option<mpsc::Receiver<Done>>,
     /// The last known state of a printer (by queue), the check running, and when it started.
     state: Option<(String, PrinterState)>,
     checking: Option<mpsc::Receiver<Done>>,
@@ -262,8 +264,8 @@ pub fn main() -> std::io::Result<()> {
         app.status = extra().demo_status.into();
     }
     sound::play(Sound::Boot);
-    if app.printers.is_empty() && !dummy {
-        app.status = backend_text(app.backend).unwrap_or_else(|| t().no_printers.into());
+    if !dummy {
+        app.load_printers();
     }
     // Optional preview testing hook when PRINTERTUI_PRELOAD_SCAN is set
     if app.tab == Tab::Scan && !dummy && std::env::var_os("PRINTERTUI_PRELOAD_SCAN").is_some() {
@@ -309,9 +311,11 @@ fn new_app(scan: bool, file: String, dummy: bool) -> App {
         dummy,
         dummy_jobs: Vec::new(),
         dummy_next_job: 1,
-        backend: if dummy { None } else { backend_problem() },
+        backend: None,
         printers: Vec::new(),
         labels: Vec::new(),
+        printer_pref: String::new(),
+        loading: None,
         state: None,
         checking: None,
         polling: None,
@@ -354,7 +358,7 @@ fn new_app(scan: bool, file: String, dummy: bool) -> App {
         clear: false,
         lang: String::new(),
         editing: None,
-        graphics: detect_graphics(),
+        graphics: Graphics::None,
         preview_area: Cell::default(),
         form_area: Cell::default(),
         popup_area: Cell::default(),
@@ -372,8 +376,6 @@ fn new_app(scan: bool, file: String, dummy: bool) -> App {
     if dummy {
         app.printers = vec![DUMMY_QUEUE.into()];
         app.state = Some((DUMMY_QUEUE.into(), dummy_state()));
-    } else {
-        app.set_printers(printers());
     }
     if !cfg!(test)
         && let Some(text) = config_path().and_then(|p| std::fs::read_to_string(p).ok())
@@ -447,6 +449,11 @@ i types, ? opens Printer Doctor, q quits.",
 fn print_files(args: &[String]) -> std::io::Result<()> {
     let files: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).map(|f| expand_home(f)).collect();
     let mut app = new_app(false, files.join("; "), false);
+    app.backend = backend_problem();
+    if app.backend.is_none() {
+        app.printers = printers();
+        app.select_printer_pref();
+    }
     match print_now(&mut app) {
         Ok(out) => {
             println!("{out}");
@@ -504,6 +511,10 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
     // first key of vim `gg` / `dd`
     let mut pending: Option<char> = None;
     loop {
+        if let Some(done) = app.loading.as_ref().and_then(finished) {
+            app.loading = None;
+            done(app);
+        }
         if let Some(done) = app.busy.as_ref().and_then(|(_, rx)| finished(rx)) {
             app.busy = None;
             done(app);
@@ -558,16 +569,23 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
                 let ids: Vec<String> = app.printing.iter().map(|(id, ..)| id.clone()).collect();
                 if flip_id.is_some() || want_queue || !ids.is_empty() {
                     app.polling = Some(task(move || {
-                        let flip_done = flip_id.as_deref().is_some_and(|id| !job_active(id));
                         let q = want_queue.then(queue);
                         let states: Vec<(String, (i32, u32))> = ids.into_iter().map(|id| {
                             let p = job_progress(&id);
                             (id, p)
                         }).collect();
+                        let flip_state = flip_id.as_deref().map(|id| {
+                            states.iter().find(|(sid, _)| sid == id).map_or_else(|| if job_active(id) { 5 } else { 9 }, |(_, (s, _))| *s)
+                        });
                         Box::new(move |app: &mut App| {
-                            if flip_done && let Mode::Flip { job, steps, .. } = &mut app.mode {
-                                *job = None;
-                                app.status = std::mem::take(steps);
+                            if let (Some(state), Mode::Flip { job, steps, .. }) = (flip_state, &mut app.mode) {
+                                if state == 9 {
+                                    *job = None;
+                                    app.status = std::mem::take(steps);
+                                } else if state >= 7 {
+                                    app.mode = Mode::Main;
+                                    app.status = t().back_cancelled.into();
+                                }
                             }
                             if let (Some(q), Mode::Queue(jobs, _)) = (q, &mut app.mode) {
                                 *jobs = q;
@@ -765,31 +783,7 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
                     }
                     _ => edit_text(addr, &mut app.cursor, k),
                 },
-                Mode::Pages(on, state) => {
-                    let i = state.selected().unwrap_or(0);
-                    match k.code {
-                        KeyCode::Esc => app.mode = Mode::Main,
-                        KeyCode::Up | KeyCode::Char('k') => state.select_previous(),
-                        KeyCode::Down | KeyCode::Char('j') => state.select_next(),
-                        KeyCode::Char('g') if gg => state.select_first(),
-                        KeyCode::Char('G') => state.select_last(),
-                        KeyCode::Char(' ') | KeyCode::Char('x') => on[i] = !on[i],
-                        KeyCode::Char('a') => {
-                            let all = on.iter().all(|b| *b);
-                            on.iter_mut().for_each(|b| *b = !all);
-                        }
-                        KeyCode::Enter => {
-                            let picked: Vec<u32> = (1..).zip(on.iter()).filter(|(_, b)| **b).map(|(n, _)| n).collect();
-                            if picked.is_empty() {
-                                app.status = t().select_a_page.into();
-                            } else {
-                                app.pages = if picked.len() == on.len() { String::new() } else { join(&picked) };
-                                app.mode = Mode::Main;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                Mode::Pages { .. } => app.pages_key(k, gg),
                 Mode::Queue(jobs, state) => match k.code {
                     KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::Main,
                     KeyCode::Up | KeyCode::Char('k') => state.select_previous(),
@@ -1007,8 +1001,11 @@ impl App {
                 // a second click adds the printer; jobs are only cancelled with x
                 return if again && matches!(self.mode, Mode::Pick(..)) { key(KeyCode::Enter) } else { Vec::new() };
             }
-            Mode::Pages(on, state) => {
+            Mode::Pages { on, state, visual } => {
                 let Some(i) = inner_row.map(|r| state.offset() + r).filter(|i| *i < on.len()) else { return Vec::new() };
+                if m.modifiers.contains(KeyModifiers::SHIFT) && visual.is_none() {
+                    *visual = state.selected();
+                }
                 state.select(Some(i));
                 return key(KeyCode::Char(' '));
             }
@@ -1060,6 +1057,7 @@ impl App {
         println!("{}", fill(t().adding, &[("name", &name), ("uri", &uri), ("note", &t().hints()[2])]));
         let res = add_printer(name, uri);
         *term = init();
+        self.loading = None;
         self.backend = backend_problem();
         self.status = match res {
             Ok(()) => fill(t().added, &[("name", &name)]),
@@ -1068,6 +1066,29 @@ impl App {
         self.set_printers(printers());
         self.printer = self.printers.iter().position(|p| p == name).unwrap_or(0);
         self.mode = Mode::Main;
+    }
+
+    fn load_printers(&mut self) {
+        self.loading = Some(task(|| {
+            let backend = backend_problem();
+            let list = if backend.is_none() { printers() } else { Vec::new() };
+            let labels = printer_labels(&list);
+            Box::new(move |app: &mut App| {
+                app.backend = backend;
+                app.labels = labels;
+                app.printers = list;
+                app.select_printer_pref();
+                if app.printers.is_empty() && app.status.is_empty() {
+                    app.status = backend_text(app.backend).unwrap_or_else(|| t().no_printers.into());
+                }
+            })
+        }));
+    }
+
+    fn select_printer_pref(&mut self) {
+        if !self.printer_pref.is_empty() {
+            self.printer = self.printers.iter().position(|p| p == &self.printer_pref).unwrap_or(0);
+        }
     }
 
     fn set_printers(&mut self, printers: Vec<String>) {
@@ -1226,7 +1247,13 @@ impl App {
             };
         }
         match row {
-            0 => pick(self.labels.get(self.printer).map_or(t().none, String::as_str)),
+            0 => pick(self.labels.get(self.printer).map(String::as_str).unwrap_or_else(|| {
+                if self.loading.is_some() {
+                    if self.printer_pref.is_empty() { "..." } else { self.printer_pref.as_str() }
+                } else {
+                    t().none
+                }
+            })),
             FILE if matches!(self.mode, Mode::Insert) => self.file.clone(),
             FILE => match split_files(&self.file)[..] {
                 [] => String::new(),
@@ -1271,11 +1298,74 @@ impl App {
                     let current = parse_ranges(&app.pages, total).unwrap_or_default();
                     let on = (1..=total).map(|n| current.contains(&n)).collect();
                     app.status = String::new();
-                    app.mode = Mode::Pages(on, ListState::default().with_selected(Some(0)));
+                    app.mode = Mode::Pages { on, state: ListState::default().with_selected(Some(0)), visual: None };
                 }
                 Err(e) => app.status = failed(e),
             })
         });
+    }
+
+    /// Handles key events in the page selector, including `v` / `Shift+Arrow` visual range selection.
+    fn pages_key(&mut self, k: KeyEvent, gg: bool) {
+        let Mode::Pages { on, state, visual } = &mut self.mode else { return };
+        let last = on.len().saturating_sub(1);
+        let cur = state.selected().unwrap_or(0).min(last);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let toggle_range = |on: &mut [bool], a: usize, b: usize| {
+            let (lo, hi) = (a.min(b), a.max(b));
+            let target = !on[lo..=hi].iter().all(|v| *v);
+            on[lo..=hi].iter_mut().for_each(|v| *v = target);
+        };
+        match k.code {
+            KeyCode::Esc => {
+                if visual.take().is_none() {
+                    self.mode = Mode::Main;
+                }
+            }
+            KeyCode::Char('v' | 'V') if !on.is_empty() => {
+                *visual = if visual.is_some() { None } else { Some(cur) };
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if shift && visual.is_none() && !on.is_empty() {
+                    *visual = Some(cur);
+                }
+                state.select(Some(cur.saturating_sub(1)));
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if shift && visual.is_none() && !on.is_empty() {
+                    *visual = Some(cur);
+                }
+                state.select(Some((cur + 1).min(last)));
+            }
+            KeyCode::Char('g') if gg => state.select(Some(0)),
+            KeyCode::Char('G') => state.select(Some(last)),
+            KeyCode::Char(' ') | KeyCode::Char('x') if !on.is_empty() => {
+                if let Some(anchor) = visual.take() {
+                    toggle_range(on, anchor, cur);
+                } else {
+                    on[cur] = !on[cur];
+                }
+            }
+            KeyCode::Char('a') => {
+                *visual = None;
+                let all = on.iter().all(|b| *b);
+                on.iter_mut().for_each(|b| *b = !all);
+            }
+            KeyCode::Enter => {
+                if let Some(anchor) = visual.take() {
+                    toggle_range(on, anchor, cur);
+                    return;
+                }
+                let picked: Vec<u32> = (1..).zip(on.iter()).filter(|(_, b)| **b).map(|(n, _)| n).collect();
+                if picked.is_empty() {
+                    self.status = t().select_a_page.into();
+                } else {
+                    self.pages = if picked.len() == on.len() { String::new() } else { join(&picked) };
+                    self.mode = Mode::Main;
+                }
+            }
+            _ => {}
+        }
     }
 
     /// A print's result: pages come out of the printer until its jobs are done (the sound plays
@@ -1304,7 +1394,7 @@ impl App {
             "printer={}\ncolor={}\nduplex={}\nreverse_back={}\nreverse={}\npaper={}\ncopies={}\nper_sheet={}\nscale={}\nquality={}\n\
              scanner={}\nscan_source={}\nscan_mode={}\nscan_dpi={}\nscan_format={}\n\
              lang={}\ntheme={}\nvolume={}\nmascot={}\ngraphics={}\nscan_folder={}\n",
-            self.printers.get(self.printer).map_or("", String::as_str),
+            self.printers.get(self.printer).map_or(self.printer_pref.as_str(), String::as_str),
             self.color, self.duplex, self.reverse_back, self.reverse, PAPERS[self.paper], self.copies, PER_SHEET[self.per_sheet], SCALES[self.scale], QUALITIES[self.quality],
             self.scanners.as_ref().and_then(|l| l.get(self.scanner)).map_or(self.scanner_pref.as_str(), |(d, _)| d.as_str()),
             SCAN_SOURCES[self.scan_source], SCAN_MODES[self.scan_mode], SCAN_DPI[self.scan_dpi], SCAN_FORMATS[self.scan_format],
@@ -1321,7 +1411,10 @@ impl App {
     fn apply(&mut self, key: &str, v: &str) {
         let b = v.parse().ok();
         match key {
-            "printer" => self.printer = self.printers.iter().position(|p| p == v).unwrap_or(self.printer),
+            "printer" => {
+                self.printer_pref = v.to_string();
+                self.printer = self.printers.iter().position(|p| p == v).unwrap_or(self.printer);
+            }
             "color" => self.color = b.unwrap_or(self.color),
             "duplex" => self.duplex = b.unwrap_or(self.duplex),
             "reverse_back" => self.reverse_back = b.unwrap_or(self.reverse_back),
@@ -1448,11 +1541,17 @@ impl App {
                 if !matches!(self.mode, Mode::Flip { .. }) && !self.status.starts_with(t().error) {
                     self.status = if self.dummy { extra().demo_done.into() } else { t().printed.into() };
                 }
+            } else if matches!(self.mode, Mode::Flip { .. }) {
+                self.mode = Mode::Main;
             }
             return;
         }
         for ((_, sides, done), (state, n)) in self.printing.iter_mut().zip(states) {
-            *done = if state >= 7 { *sides } else { n.min(*sides) };
+            *done = match state {
+                9 => *sides,
+                7 | 8 => *done,
+                _ => (*done).max(n).min(*sides),
+            };
         }
     }
 
@@ -2367,13 +2466,27 @@ fn draw(f: &mut Frame, app: &mut App) {
                 .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
             f.render_stateful_widget(list, area, state);
         }
-        Mode::Pages(on, state) => {
-            let area = popup(f, 76, on.len() as u16 + 2);
-            let items: Vec<ListItem> =
-                on.iter().enumerate().map(|(i, b)| ListItem::new(format!(" [{}] {}", if *b { "x" } else { " " }, fill(t.page_item, &[("n", &(i + 1))])))).collect();
+        Mode::Pages { on, state, visual } => {
+            let area = popup(f, 86, on.len() as u16 + 2);
+            let cur = state.selected().unwrap_or(0).min(on.len().saturating_sub(1));
+            let range = visual.map(|a| (a.min(cur), a.max(cur)));
+            let items: Vec<ListItem> = on
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let in_vis = range.is_some_and(|(lo, hi)| (lo..=hi).contains(&i));
+                    let mark = if in_vis { "▸" } else { " " };
+                    let item = ListItem::new(format!("{mark}[{}] {}", if *b { "x" } else { " " }, fill(t.page_item, &[("n", &(i + 1))])));
+                    if in_vis { item.style(Style::new().fg(WHITE).bg(ACCENT)) } else { item }
+                })
+                .collect();
             let n = on.iter().filter(|b| **b).count();
+            let mut block = panel(format!(" {} ", fill(t.pages_title, &[("n", &n), ("all", &on.len())]))).border_style(Style::new().fg(ACCENT));
+            if let Some((lo, hi)) = range {
+                block = block.title_bottom(format!(" VISUAL {}–{} ", lo + 1, hi + 1));
+            }
             let list = List::new(items)
-                .block(panel(format!(" {} ", fill(t.pages_title, &[("n", &n), ("all", &on.len())]))).border_style(Style::new().fg(ACCENT)))
+                .block(block)
                 .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
             f.render_stateful_widget(list, area, state);
         }
@@ -2612,6 +2725,23 @@ fn dummy_scan_and_copy_end_to_end() {
 }
 
 #[test]
+fn startup_does_not_block_and_restores_saved_printer() {
+    let start = Instant::now();
+    let mut app = new_app(false, String::new(), false);
+    assert!(start.elapsed() < Duration::from_millis(500), "new_app blocked for {:?}", start.elapsed());
+    app.apply("printer", "second");
+    let (_tx, rx) = mpsc::channel();
+    app.loading = Some(rx);
+    assert_eq!(app.value(0), "< second >");
+    app.loading = None;
+    app.printers = vec!["first".into(), "second".into()];
+    app.labels = vec!["First".into(), "Second".into()];
+    app.select_printer_pref();
+    assert_eq!(app.printer, 1);
+    assert_eq!(app.value(0), "< Second >");
+}
+
+#[test]
 fn kitty_placeholders_stay_intact_around_flip_popup() {
     let mut app = new_app(false, "doc.pdf".into(), true);
     app.graphics = Graphics::Kitty(false);
@@ -2650,6 +2780,65 @@ fn kitty_placeholders_stay_intact_around_flip_popup() {
             }
         }
     }
+}
+
+#[test]
+fn pages_visual_select() {
+    let mut app = new_app(false, String::new(), true);
+    app.mode = Mode::Pages { on: vec![false; 6], state: ListState::default().with_selected(Some(1)), visual: None };
+    let k = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // `v` + `j` + `j` highlights 2..=4 (1-based) and renders VISUAL indicator; `Space` checks them
+    app.pages_key(k(KeyCode::Char('v')), false);
+    app.pages_key(k(KeyCode::Char('j')), false);
+    app.pages_key(k(KeyCode::Char('j')), false);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+    term.draw(|f| draw(f, &mut app)).unwrap();
+    let screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+    assert!(screen.contains("VISUAL 2–4"));
+    app.pages_key(k(KeyCode::Char(' ')), false);
+
+    // `Shift+Up` from row 5 (page 6) backward to 4 (page 5) enters visual mode; `Esc` cancels without closing
+    app.pages_key(k(KeyCode::Char('G')), false);
+    app.pages_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT), false);
+    app.pages_key(k(KeyCode::Esc), false);
+    assert!(matches!(app.mode, Mode::Pages { visual: None, .. }));
+
+    // Re-enter `v` upward on 5..=6, confirm range with `Enter`, then second `Enter` applies `app.pages`
+    app.pages_key(k(KeyCode::Char('v')), false);
+    app.pages_key(k(KeyCode::Char('G')), false);
+    app.pages_key(k(KeyCode::Enter), false);
+    app.pages_key(k(KeyCode::Enter), false);
+    assert!(matches!(app.mode, Mode::Main));
+    assert_eq!(app.pages, "2-6");
+}
+
+#[test]
+fn print_progress_stays_monotonic_and_exits_flip_on_cancel() {
+    let mut app = new_app(false, String::new(), true);
+    app.printing = vec![("q-1".into(), 6, 0)];
+    app.apply_job_states(vec![(5, 3)]);
+    assert_eq!(app.printing[0].2, 3);
+    // Transient 0 while CUPS wraps up must not rewind the displayed page
+    app.apply_job_states(vec![(5, 0)]);
+    assert_eq!(app.printing[0].2, 3);
+    assert!(app.progress().contains("4"));
+
+    // Cancelling the front job closes Mode::Flip instead of prompting to flip
+    app.mode = Mode::Flip {
+        job: Some("q-1".into()),
+        steps: "flip".into(),
+        back: (Job {
+            printer: "q".into(), file: String::new(), color: false, sides: false,
+            paper: "A4", pages: None, reverse: false, copies: 1, collate: true, per_sheet: 1, quality: 4,
+        }, 1),
+        files: vec![],
+        next: 0,
+        use_range: false,
+    };
+    app.apply_job_states(vec![(7, 3)]);
+    assert!(app.printing.is_empty());
+    assert!(matches!(app.mode, Mode::Main));
 }
 
 /// The character at a screen column of `s`, for mouse clicks.
@@ -2765,6 +2954,7 @@ fn draw_stage(f: &mut Frame, app: &App, area: ratatui::layout::Rect) {
     let tick = app.started.elapsed().as_millis();
     let (text, work) = match &app.busy {
         Some((msg, _)) => (format!("{msg}..."), if app.scanning { Work::Scan } else { Work::Busy }),
+        None if app.loading.is_some() && app.printers.is_empty() && app.tab == Tab::Print && app.status.is_empty() => (format!("{}...", t().searching_printers), Work::Busy),
         None if app.editing.is_some() => (format!("{}...", t().editing_page), Work::Busy),
         None if app.viewing.is_some() && app.tab == Tab::Print && app.status.is_empty() => (format!("{}...", t().drawing_preview), Work::Busy),
         None if !app.printing.is_empty() && !matches!(app.mode, Mode::Flip { job: None, .. }) => (app.progress(), Work::None),

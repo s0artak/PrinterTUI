@@ -31,6 +31,8 @@ pub fn system_language() -> String {
 
 /// Printer of each job id seen, since winspool needs the printer to look a job up.
 static JOB_PRINTER: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+/// PDFium C library is not re-entrant across concurrent threads (preview + print).
+static PDFIUM_LOCK: Mutex<()> = Mutex::new(());
 
 fn remember(id: u32, printer: &str) {
     JOB_PRINTER.lock().unwrap().get_or_insert_default().insert(id, printer.to_string());
@@ -290,8 +292,10 @@ fn devmode(printer: &str, job: &Job, landscape: bool) -> Result<Vec<u64>, String
 /// Draws the job's pages onto the printer with pdfium and GDI; returns the spooler job id.
 /// `output` sends it to a file instead of the device (for printers like "Microsoft Print to PDF").
 fn print_pdf(job: &Job, output: Option<&str>) -> Result<u32, String> {
+    let bytes = std::fs::read(&job.file).map_err(|e| format!("{}: {e}", job.file))?;
+    let _guard = PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pdfium = pdfium()?;
-    let doc = pdfium.load_pdf_from_file(&job.file, None).map_err(|e| format!("{}: {e}", job.file))?;
+    let doc = pdfium.load_pdf_from_byte_vec(bytes, None).map_err(|e| format!("{}: {e}", job.file))?;
     let total = doc.pages().len() as u32;
     let pages = parse_ranges(job.pages.as_deref().unwrap_or(""), total)?;
     let mut sheets: Vec<&[u32]> = pages.chunks(job.per_sheet as usize).collect();
@@ -425,13 +429,17 @@ pub fn photo_to_jpeg(_file: &str) -> Option<Result<String, String>> {
 
 /// One page of a PDF as a PNG for the preview, drawn by pdfium.
 pub fn render_page(pdf: &str, page: u32, png: &str) -> Result<(), String> {
-    let doc = pdfium()?.load_pdf_from_file(pdf, None).map_err(|e| format!("{pdf}: {e}"))?;
-    let err = |e: PdfiumError| format!("page {page}: {e}");
-    // the bitmap borrows the page, so it has to outlive it
-    let pdf_page = doc.pages().get((page - 1) as PdfPageIndex).map_err(err)?;
-    let bitmap = pdf_page.render_with_config(&PdfRenderConfig::new().set_target_width(1000).render_form_data(true)).map_err(err)?;
-    let img = image::RgbaImage::from_raw(bitmap.width() as u32, bitmap.height() as u32, bitmap.as_rgba_bytes()).ok_or("pdfium: bad bitmap")?;
-    img.save_with_format(png, image::ImageFormat::Png).map_err(|e| format!("{png}: {e}"))
+    let bytes = std::fs::read(pdf).map_err(|e| format!("{pdf}: {e}"))?;
+    let img = {
+        let _guard = PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = pdfium()?.load_pdf_from_byte_vec(bytes, None).map_err(|e| format!("{pdf}: {e}"))?;
+        let err = |e: PdfiumError| format!("page {page}: {e}");
+        // the bitmap borrows the page, so it has to outlive it
+        let pdf_page = doc.pages().get((page - 1) as PdfPageIndex).map_err(err)?;
+        let bitmap = pdf_page.render_with_config(&PdfRenderConfig::new().set_target_width(1000).render_form_data(true)).map_err(err)?;
+        image::RgbaImage::from_raw(bitmap.width() as u32, bitmap.height() as u32, bitmap.as_rgba_bytes()).ok_or("pdfium: bad bitmap")?
+    };
+    save_png(&DynamicImage::ImageRgba8(img), png)
 }
 
 /// Prints a job, returns "request id is <id> (<printer>)" like `lp` does.

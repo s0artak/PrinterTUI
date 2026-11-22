@@ -16,6 +16,7 @@ use image::{ColorType, DynamicImage, GrayImage, ImageFormat, Luma};
 use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, TextRenderingMode, UnicodeCmap};
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub type Thumb = (usize, usize, Vec<u8>);
@@ -26,6 +27,9 @@ static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static JOBS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// One document conversion at a time: LibreOffice locks its profile, so runs in parallel can fail.
 static CONVERT: Mutex<()> = Mutex::new(());
+/// Serializes PDF preparation so concurrent preview and print threads never race on work_dir outputs.
+static PREPARE: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const PAPERS: [&str; 5] = ["A4", "Letter", "Legal", "A5", "A3"];
 /// Pages per sheet side (`number-up`).
@@ -78,10 +82,23 @@ pub fn fresh(src: &str, out: &std::path::Path) -> bool {
     matches!((modified(src.as_ref()), modified(out)), (Ok(s), Ok(o)) if o >= s)
 }
 
+/// A unique temporary sibling path for atomic writes across concurrent threads.
+pub fn unique_tmp(out: &std::path::Path, ext: &str) -> std::path::PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    out.with_extension(format!("{}.{}.{ext}", std::process::id(), seq))
+}
+
 /// Writes aside and renames, so a print reading the previous version never sees half a file.
 fn write_atomic(out: &std::path::Path, data: &[u8]) -> Result<(), String> {
-    let tmp = out.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, out)).map_err(|e| format!("{}: {e}", out.display()))
+    let tmp = unique_tmp(out, "tmp");
+    std::fs::write(&tmp, data).map_err(|e| format!("{}: {e}", out.display()))?;
+    if std::fs::rename(&tmp, out).is_ok() {
+        return Ok(());
+    }
+    // On Windows a concurrent reader can momentarily block replacing an existing file.
+    let res = std::fs::write(out, data).map_err(|e| format!("{}: {e}", out.display()));
+    let _ = std::fs::remove_file(&tmp);
+    res
 }
 
 /// Paper size in inches, portrait (width, height).
@@ -99,24 +116,35 @@ pub fn paper_inches(paper: &str) -> (f32, f32) {
 /// The PDF is reused while it is newer than the file, so the preview does not convert it again.
 pub fn to_pdf(file: &str) -> Result<String, String> {
     let dir = work_dir(file)?;
-    let d = dir.to_str().ok_or("Bad temp dir")?;
     let stem = std::path::Path::new(file).file_stem().ok_or("Bad file name")?;
-    let pdf = dir.join(stem).with_extension("pdf").to_string_lossy().into_owned();
-    if fresh(file, pdf.as_ref()) && page_count(&pdf).is_some() {
-        return Ok(pdf);
-    }
+    let pdf_path = dir.join(stem).with_extension("pdf");
+    let pdf = pdf_path.to_string_lossy().into_owned();
     let _one = CONVERT.lock().unwrap_or_else(|e| e.into_inner());
-    // a conversion that finished while this one waited may have written the PDF already
-    if fresh(file, pdf.as_ref()) && page_count(&pdf).is_some() {
+    if fresh(file, &pdf_path) && page_count(&pdf).is_some() {
         return Ok(pdf);
     }
-    let _ = std::fs::remove_file(&pdf);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage = dir.join(format!("conv-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+    let d = stage.to_str().ok_or("Bad temp dir")?;
     // own profile, so a running LibreOffice window does not swallow the conversion
     // (a file URL: file:///tmp/... or file:///C:/Users/...)
     let base = std::env::temp_dir().join("printertui");
-    let profile = format!("-env:UserInstallation=file:///{}/profile", base.to_string_lossy().replace('\\', "/").trim_start_matches('/'));
-    run(&soffice(), &[&profile, "--headless", "--convert-to", "pdf", "--outdir", d, file])
-        .map_err(|e| format!("Could not convert {file} to PDF (is libreoffice installed?): {e}"))?;
+    let profile_path = base.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+    let profile = format!("-env:UserInstallation=file:///{}/profile", profile_path.trim_start_matches('/'));
+    let res = run(&soffice(), &[&profile, "--headless", "--convert-to", "pdf", "--outdir", d, file])
+        .map_err(|e| format!("Could not convert {file} to PDF (is libreoffice installed?): {e}"))
+        .and_then(|_| {
+            let staged_pdf = stage.join(stem).with_extension("pdf");
+            let staged_str = staged_pdf.to_string_lossy();
+            if page_count(&staged_str).is_none() {
+                return Err(format!("LibreOffice could not convert {file} to PDF"));
+            }
+            let bytes = std::fs::read(&staged_pdf).map_err(|e| format!("{}: {e}", staged_pdf.display()))?;
+            write_atomic(&pdf_path, &bytes)
+        });
+    let _ = std::fs::remove_dir_all(&stage);
+    res?;
     page_count(&pdf).map(|_| pdf).ok_or(format!("LibreOffice could not convert {file} to PDF"))
 }
 
@@ -125,6 +153,7 @@ pub fn to_pdf(file: &str) -> Result<String, String> {
 // ponytail: links and form fields (annotations) keep their size and place; scale them too if a form ever prints wrong
 pub fn scale_pdf(file: &str, percent: u32) -> Result<String, String> {
     use lopdf::{Dictionary, Object, Stream};
+    let _guard = PREPARE.lock().unwrap_or_else(|e| e.into_inner());
     let out = work_dir(file)?.join(format!("scaled-{percent}.pdf"));
     let out_str = out.to_string_lossy().into_owned();
     if fresh(file, &out) && page_count(&out_str).is_some() {
@@ -154,6 +183,7 @@ pub fn scale_pdf(file: &str, percent: u32) -> Result<String, String> {
 /// saving it to a temporary file in `work_dir`. Returns the path to the padded PDF.
 pub fn append_blank_page(file: &str) -> Result<String, String> {
     use lopdf::{Dictionary, Object, Stream};
+    let _guard = PREPARE.lock().unwrap_or_else(|e| e.into_inner());
     let err = |e: lopdf::Error| format!("{file}: {e}");
     let mut doc = lopdf::Document::load(file).map_err(err)?;
     let pages = doc.get_pages();
@@ -249,14 +279,16 @@ fn page_box(doc: &lopdf::Document, page: lopdf::ObjectId) -> Option<[f64; 4]> {
 /// larger: the print system shrinks big pages to the paper, but prints small ones as they are.
 // ponytail: only CUPS turns a sideways photo to fit; on Windows it prints upright and smaller
 fn photo_pdf(file: &str, paper: &str) -> Result<String, String> {
+    let _guard = PREPARE.lock().unwrap_or_else(|e| e.into_inner());
     let out = work_dir(file)?.join(format!("photo-{paper}.pdf"));
-    if !fresh(file, &out) {
+    let out_str = out.to_string_lossy().into_owned();
+    if !fresh(file, &out) || page_count(&out_str).is_none() {
         let (w, h) = { let img = open(file)?; (img.width() as f32, img.height() as f32) };
         let (pw, ph) = paper_inches(paper);
         let dpi = (w / pw).max(h / ph).min((w / ph).max(h / pw)).ceil().max(1.0);
         write_atomic(&out, &images_to_pdf(&[file.to_string()], dpi as u32, &[])?)?;
     }
-    Ok(out.to_string_lossy().into_owned())
+    Ok(out_str)
 }
 
 /// The PDF that gets printed for a file: a photo, a text file or a document converted if it is
@@ -293,6 +325,7 @@ fn plain_text(file: &str) -> Option<String> {
 
 /// Plain text on pages of the paper in Courier 10 pt, long lines wrapped.
 fn text_pdf(file: &str, text: &str, paper: &str) -> Result<String, String> {
+    let _guard = PREPARE.lock().unwrap_or_else(|e| e.into_inner());
     let out = work_dir(file)?.join(format!("text-{paper}.pdf"));
     let out_str = out.to_string_lossy().into_owned();
     if fresh(file, &out) && page_count(&out_str).is_some() {
@@ -560,9 +593,7 @@ pub type IppAttributes = std::collections::HashMap<String, Vec<IppValue>>;
 /// What the printer state shows: ink, and the problems that need a person.
 pub const STATE_ATTRIBUTES: [&str; 5] = ["printer-state", "printer-state-reasons", "marker-colors", "marker-levels", "marker-low-levels"];
 
-/// Asks a printer for attributes over IPP (Get-Printer-Attributes), or about one of its jobs
-/// (Get-Job-Attributes). `url` is its ipp://, ipps://, http:// or https:// address.
-pub fn ipp_attributes(url: &str, job: Option<i32>, names: &[&str]) -> Result<IppAttributes, String> {
+fn ipp_request(url: &str, op: u16, job: Option<i32>, extra: &[(&str, &[u8])], names: &[&str]) -> Result<Vec<u8>, String> {
     let (scheme, rest) = url.split_once("://").ok_or(format!("Bad printer address: {url}"))?;
     let (transport, ipp_scheme, default_port) = match scheme {
         "ipp" => ("http", "ipp", 631),
@@ -574,7 +605,8 @@ pub fn ipp_attributes(url: &str, job: Option<i32>, names: &[&str]) -> Result<Ipp
     let (authority, path) = rest.find('/').map_or((rest, "/ipp/print"), |i| (&rest[..i], &rest[i..]));
     let has_port = authority.rsplit_once(':').is_some_and(|(_, p)| !p.contains(']') && !p.is_empty());
     let authority = if has_port { authority.to_string() } else { format!("{authority}:{default_port}") };
-    let mut body = vec![1, 1, 0, if job.is_some() { 0x09 } else { 0x0B }, 0, 0, 0, 1, 0x01];
+    let [op_hi, op_lo] = op.to_be_bytes();
+    let mut body = vec![1, 1, op_hi, op_lo, 0, 0, 0, 1, 0x01];
     let mut attr = |tag: u8, name: &str, value: &[u8]| {
         body.push(tag);
         body.extend((name.len() as u16).to_be_bytes());
@@ -588,6 +620,9 @@ pub fn ipp_attributes(url: &str, job: Option<i32>, names: &[&str]) -> Result<Ipp
     if let Some(id) = job {
         attr(0x21, "job-id", &id.to_be_bytes());
     }
+    for (name, value) in extra {
+        attr(0x44, name, value);
+    }
     for (i, name) in names.iter().enumerate() {
         // more values of the same attribute have no name
         attr(0x44, if i == 0 { "requested-attributes" } else { "" }, name.as_bytes());
@@ -599,11 +634,25 @@ pub fn ipp_attributes(url: &str, job: Option<i32>, names: &[&str]) -> Result<Ipp
         .with_timeout(3)
         .send()
         .map_err(|e| e.to_string())?;
-    parse_ipp(res.as_bytes()).ok_or(format!("{url}: not an IPP answer"))
+    Ok(res.into_bytes())
 }
 
-/// An IPP response's attributes; None when it is malformed or reports an error.
-fn parse_ipp(data: &[u8]) -> Option<IppAttributes> {
+/// Asks a printer for attributes over IPP (Get-Printer-Attributes), or about one of its jobs
+/// (Get-Job-Attributes). `url` is its ipp://, ipps://, http:// or https:// address.
+pub fn ipp_attributes(url: &str, job: Option<i32>, names: &[&str]) -> Result<IppAttributes, String> {
+    let bytes = ipp_request(url, if job.is_some() { 0x0009 } else { 0x000B }, job, &[], names)?;
+    parse_ipp(&bytes).ok_or(format!("{url}: not an IPP answer"))
+}
+
+/// Lists jobs from an IPP printer or queue (`which` is e.g. `"not-completed"` or `"completed"`).
+pub fn ipp_jobs(url: &str, which: &str, names: &[&str]) -> Result<Vec<IppAttributes>, String> {
+    let bytes = ipp_request(url, 0x000A, None, &[("which-jobs", which.as_bytes())], names)?;
+    let groups = parse_ipp_groups(&bytes).ok_or(format!("{url}: not an IPP answer"))?;
+    Ok(groups.into_iter().filter(|(tag, attrs)| *tag == 0x02 && !attrs.is_empty()).map(|(_, attrs)| attrs).collect())
+}
+
+/// An IPP response's attribute groups; None when malformed or reporting an IPP error status.
+fn parse_ipp_groups(data: &[u8]) -> Option<Vec<(u8, IppAttributes)>> {
     let take = |i: &mut usize, n: usize| {
         let part = data.get(*i..*i + n)?;
         *i += n;
@@ -613,13 +662,20 @@ fn parse_ipp(data: &[u8]) -> Option<IppAttributes> {
     if u16::from_be_bytes([*data.get(2)?, *data.get(3)?]) >= 0x0400 {
         return None;
     }
-    let (mut i, mut attrs, mut last) = (8, IppAttributes::new(), String::new());
+    let (mut i, mut groups, mut cur_tag, mut cur, mut last) = (8, Vec::new(), 0u8, IppAttributes::new(), String::new());
     while let Some(&tag) = data.get(i) {
         i += 1;
         match tag {
             0x03 => break,
             // the start of an attribute group
-            0x00..=0x0F => continue,
+            0x00..=0x0F => {
+                if !cur.is_empty() {
+                    groups.push((cur_tag, std::mem::take(&mut cur)));
+                }
+                cur_tag = tag;
+                last.clear();
+                continue;
+            }
             _ => {}
         }
         let n = short(&mut i)?;
@@ -633,9 +689,23 @@ fn parse_ipp(data: &[u8]) -> Option<IppAttributes> {
             (0x21 | 0x23, &[a, b, c, d]) => IppValue::Int(i32::from_be_bytes([a, b, c, d])),
             _ => IppValue::Text(String::from_utf8_lossy(value).into_owned()),
         };
-        attrs.entry(last.clone()).or_default().push(value);
+        cur.entry(last.clone()).or_default().push(value);
     }
-    Some(attrs)
+    if !cur.is_empty() {
+        groups.push((cur_tag, cur));
+    }
+    Some(groups)
+}
+
+/// An IPP response's merged attributes; None when malformed or reporting an error.
+fn parse_ipp(data: &[u8]) -> Option<IppAttributes> {
+    let mut merged = IppAttributes::new();
+    for (_, group) in parse_ipp_groups(data)? {
+        for (k, v) in group {
+            merged.entry(k).or_default().extend(v);
+        }
+    }
+    Some(merged)
 }
 
 /// What a printer reports about itself.
@@ -942,7 +1012,10 @@ fn decode<R: std::io::BufRead + std::io::Seek>(reader: image::ImageReader<R>, pa
 }
 
 fn save_png(img: &DynamicImage, path: &str) -> Result<(), String> {
-    img.save_with_format(path, ImageFormat::Png).map_err(|e| format!("{path}: {e}"))
+    let mut buf = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut buf), ImageFormat::Png)
+        .map_err(|e| format!("{path}: {e}"))?;
+    write_atomic(std::path::Path::new(path), &buf)
 }
 
 /// Grayscale thumbnail of an image as (width, height, pixels), plus `<image>.preview.png`
@@ -1474,6 +1547,16 @@ fn ipp_answer_to_state() {
     // an error status, or a cut-off answer, is no answer
     assert!(parse_ipp(&[1, 1, 0x04, 0x06, 0, 0, 0, 1, 3]).is_none());
     assert!(parse_ipp(&data[..30]).is_none());
+    // Get-Jobs splits each 0x02 job-attributes group cleanly
+    let mut jobs = vec![1, 1, 0, 0, 0, 0, 0, 1, 0x02];
+    jobs.push(0x21); jobs.extend(6u16.to_be_bytes()); jobs.extend(b"job-id"); jobs.extend(4u16.to_be_bytes()); jobs.extend(1i32.to_be_bytes());
+    jobs.push(0x02);
+    jobs.push(0x21); jobs.extend(6u16.to_be_bytes()); jobs.extend(b"job-id"); jobs.extend(4u16.to_be_bytes()); jobs.extend(2i32.to_be_bytes());
+    jobs.push(0x03);
+    let groups = parse_ipp_groups(&jobs).unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].1.get("job-id"), Some(&vec![IppValue::Int(1)]));
+    assert_eq!(groups[1].1.get("job-id"), Some(&vec![IppValue::Int(2)]));
 }
 
 #[test]
@@ -1591,4 +1674,58 @@ fn prepare_duplex_manages_odd_batches() {
     assert_eq!(page_count(&padded5), Some(6));
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn concurrent_preview_and_print_prep_never_collide() {
+    let dir = std::env::temp_dir().join(format!("printertui-conc-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let txt = dir.join("notes with space.txt");
+    std::fs::write(&txt, "Hello concurrent preview and print!\nLine 2\n").unwrap();
+    let txt_str = txt.to_string_lossy().into_owned();
+
+    std::thread::scope(|s| {
+        for tid in 0..4 {
+            let txt_ref = &txt_str;
+            let dir_ref = &dir;
+            s.spawn(move || {
+                for step in 0..4 {
+                    let scale = if (tid + step) % 2 == 0 { 100 } else { 85 };
+                    let pdf = printable("test/fisica_3paginas.pdf", scale, "A4").unwrap();
+                    assert_eq!(page_count(&pdf), Some(3));
+                    let p1 = dir_ref
+                        .join(format!("p1-{tid}-{step}.png"))
+                        .to_string_lossy()
+                        .into_owned();
+                    let sheet = dir_ref
+                        .join(format!("sheet-{tid}-{step}.png"))
+                        .to_string_lossy()
+                        .into_owned();
+                    render_page(&pdf, 1, &p1).unwrap();
+                    sheet_png(std::slice::from_ref(&p1), "A4", 2, &sheet).unwrap();
+                    assert!(std::fs::metadata(&sheet).unwrap().len() > 64);
+
+                    if tid % 2 == 0 {
+                        let (padded, front, back) =
+                            prepare_duplex(&pdf, 3, &[1, 2, 3], 1).unwrap();
+                        assert_eq!(front, vec![1, 3]);
+                        assert_eq!(back, vec![2, 4]);
+                        assert_eq!(page_count(&padded), Some(4));
+                    } else {
+                        let tpdf = printable(txt_ref, 100, "A4").unwrap();
+                        assert_eq!(page_count(&tpdf), Some(1));
+                        let tpng = dir_ref
+                            .join(format!("txt-{tid}-{step}.png"))
+                            .to_string_lossy()
+                            .into_owned();
+                        render_page(&tpdf, 1, &tpng).unwrap();
+                        assert!(std::fs::metadata(&tpng).unwrap().len() > 64);
+                    }
+                }
+            });
+        }
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

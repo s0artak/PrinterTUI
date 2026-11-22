@@ -74,13 +74,50 @@ pub fn doctor_scan() -> crate::DoctorScan {
 /// (`lpadmin -p QUEUE -D "Name"`), else the model, plus the network address.
 pub fn printer_label(queue: &str, lpoptions: &str) -> String {
     let opt = |key| lpoption(lpoptions, key);
-    let info = opt("printer-info").filter(|i| !i.is_empty() && i != queue);
-    let model = opt("printer-make-and-model").map(|m| m.trim_end_matches(" - IPP Everywhere").to_string());
-    let name = info.or(model).unwrap_or_else(|| queue.to_string());
-    match opt("device-uri").as_deref().and_then(uri_host) {
+    format_printer_label(queue, opt("printer-info").as_deref(), opt("printer-make-and-model").as_deref(), opt("device-uri").as_deref())
+}
+
+fn format_printer_label(queue: &str, info: Option<&str>, model: Option<&str>, uri: Option<&str>) -> String {
+    let info = info.filter(|i| !i.is_empty() && *i != queue);
+    let model = model.filter(|m| !m.is_empty()).map(|m| m.trim_end_matches(" - IPP Everywhere"));
+    let name = info.or(model).unwrap_or(queue);
+    match uri.and_then(uri_host) {
         Some((scheme, host)) if NETWORK.contains(&scheme) => format!("{name} ({host})"),
-        _ => name,
+        _ => name.to_string(),
     }
+}
+
+fn local_cups_attrs(queue: &str, names: &[&str]) -> Option<IppAttributes> {
+    if std::env::var_os("CUPS_SERVER").is_some() {
+        return None;
+    }
+    ipp_attributes(&format!("ipp://localhost/printers/{queue}"), None, names).ok()
+}
+
+fn ipp_text(attrs: &IppAttributes, key: &str) -> Option<String> {
+    match attrs.get(key)?.first()? {
+        IppValue::Text(s) => Some(s.clone()),
+        IppValue::Int(_) => None,
+    }
+}
+
+fn ipp_int(attrs: &IppAttributes, key: &str) -> Option<i32> {
+    match attrs.get(key)?.first()? {
+        IppValue::Int(v) => Some(*v),
+        IppValue::Text(_) => None,
+    }
+}
+
+fn resolve_ipp_uri(uri: &str) -> Option<String> {
+    let uri = if uri.starts_with("dnssd://") { bonjour_uri(uri)? } else { uri.to_string() };
+    matches!(uri_host(&uri), Some(("ipp" | "ipps" | "http" | "https", _))).then_some(uri)
+}
+
+fn printer_ipp_uri(queue: &str) -> Option<String> {
+    let raw = local_cups_attrs(queue, &["device-uri"])
+        .and_then(|a| ipp_text(&a, "device-uri"))
+        .or_else(|| lpoption(&run("lpoptions", &["-p", queue]).ok()?, "device-uri"))?;
+    resolve_ipp_uri(&raw)
 }
 
 /// One value from `lpoptions -p` output: key=value, key='quoted value' or key=escaped\ value.
@@ -96,15 +133,18 @@ fn lpoption(lpoptions: &str, key: &str) -> Option<String> {
 /// The printer's ink and problems: asked over IPP when CUPS reaches it that way (live, and
 /// "offline" when it does not answer), else CUPS' copy from its last job.
 pub fn printer_state(queue: &str) -> PrinterState {
-    let opts = run("lpoptions", &["-p", queue]).unwrap_or_default();
-    let uri = lpoption(&opts, "device-uri").unwrap_or_default();
-    // a printer macOS added has a Bonjour name: its address, to ask it directly
-    let uri = if uri.starts_with("dnssd://") { bonjour_uri(&uri).unwrap_or(uri) } else { uri };
-    if !matches!(uri_host(&uri), Some(("ipp" | "ipps" | "http" | "https", _))) {
-        let mut state = cups_state(&opts);
+    let (uri, cached) = match local_cups_attrs(queue, &["device-uri", "printer-state", "printer-state-reasons", "marker-colors", "marker-levels", "marker-low-levels"]) {
+        Some(attrs) => (ipp_text(&attrs, "device-uri").unwrap_or_default(), PrinterState::from(&attrs)),
+        None => {
+            let opts = run("lpoptions", &["-p", queue]).unwrap_or_default();
+            (lpoption(&opts, "device-uri").unwrap_or_default(), cups_state(&opts))
+        }
+    };
+    let Some(uri) = resolve_ipp_uri(&uri) else {
+        let mut state = cached;
         state.ink_source = InkSource::CupsCache;
         return state;
-    }
+    };
     match ipp_attributes(&uri, None, &STATE_ATTRIBUTES) {
         Ok(attrs) => {
             let mut state = PrinterState::from(&attrs);
@@ -112,7 +152,7 @@ pub fn printer_state(queue: &str) -> PrinterState {
             state
         }
         Err(_) => {
-            let mut state = cups_state(&opts);
+            let mut state = cached;
             state.ink_source = InkSource::CupsCache;
             state.problems.push("offline".into());
             state
@@ -130,7 +170,26 @@ fn cups_state(lpoptions: &str) -> PrinterState {
 }
 
 pub fn printer_labels(queues: &[String]) -> Vec<String> {
-    queues.iter().map(|q| printer_label(q, &run("lpoptions", &["-p", q]).unwrap_or_default())).collect()
+    std::thread::scope(|s| {
+        let handles: Vec<_> = queues
+            .iter()
+            .map(|q| {
+                s.spawn(move || {
+                    if let Some(attrs) = local_cups_attrs(q, &["printer-info", "printer-make-and-model", "device-uri"]) {
+                        format_printer_label(
+                            q,
+                            ipp_text(&attrs, "printer-info").as_deref(),
+                            ipp_text(&attrs, "printer-make-and-model").as_deref(),
+                            ipp_text(&attrs, "device-uri").as_deref(),
+                        )
+                    } else {
+                        printer_label(q, &run("lpoptions", &["-p", q]).unwrap_or_default())
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    })
 }
 
 /// Sends a job with `lp`, returns its "request id is ..." line.
@@ -165,17 +224,46 @@ pub fn job_active(id: &str) -> bool {
         .is_ok_and(|s| s.lines().any(|l| l.split_whitespace().next() == Some(id)))
 }
 
+fn completed_pages(attrs: &IppAttributes) -> Option<u32> {
+    let imp = ipp_int(attrs, "job-impressions-completed").filter(|&v| v > 0);
+    let sheets = ipp_int(attrs, "job-media-sheets-completed");
+    imp.or(sheets).map(|v| v.max(0) as u32)
+}
+
+fn pick_printer_job<'a>(jobs: &'a [IppAttributes], job_name: Option<&str>) -> Option<&'a IppAttributes> {
+    if let Some(name) = job_name.filter(|s| !s.is_empty()) {
+        if let Some(m) = jobs.iter().find(|j| ipp_text(j, "job-name").as_deref() == Some(name)) {
+            return Some(m);
+        }
+        return (jobs.len() == 1 && ipp_text(&jobs[0], "job-name").is_none()).then(|| &jobs[0]);
+    }
+    (jobs.len() == 1).then(|| &jobs[0])
+}
+
 /// A job's IPP state (3 pending ... 5 printing, 7 canceled, 8 aborted, 9 completed) and the sheet
-/// sides printed so far, as CUPS hears them from the printer; only the state if CUPS cannot be asked.
+/// sides printed so far. Queries the network printer directly while CUPS is printing, because CUPS
+/// often leaves `job-impressions-completed` at 0 until the job finishes.
 pub fn job_progress(id: &str) -> (i32, u32) {
     let ask = || {
+        if std::env::var_os("CUPS_SERVER").is_some() {
+            return None;
+        }
         let (queue, n) = id.rsplit_once('-')?;
-        let attrs = ipp_attributes(&format!("ipp://localhost/printers/{queue}"), Some(n.parse().ok()?), &["job-state", "job-impressions-completed"]).ok()?;
-        let int = |k| match attrs.get(k)?.first()? {
-            IppValue::Int(v) => Some(*v),
-            IppValue::Text(_) => None,
-        };
-        Some((int("job-state")?, int("job-impressions-completed").unwrap_or(0).max(0) as u32))
+        let attrs = ipp_attributes(
+            &format!("ipp://localhost/printers/{queue}"),
+            Some(n.parse().ok()?),
+            &["job-state", "job-impressions-completed", "job-media-sheets-completed", "job-name"],
+        )
+        .ok()?;
+        let state = ipp_int(&attrs, "job-state")?;
+        let cups_done = completed_pages(&attrs).unwrap_or(0);
+        if state >= 7 {
+            return Some((state, cups_done));
+        }
+        let printer_done = printer_ipp_uri(queue)
+            .and_then(|uri| ipp_jobs(&uri, "not-completed", &["job-state", "job-impressions-completed", "job-media-sheets-completed", "job-name"]).ok())
+            .and_then(|jobs| pick_printer_job(&jobs, ipp_text(&attrs, "job-name").as_deref()).and_then(completed_pages));
+        Some((state, printer_done.unwrap_or(cups_done)))
     };
     ask().unwrap_or_else(|| (if job_active(id) { 5 } else { 9 }, 0))
 }
@@ -411,16 +499,28 @@ pub fn photo_to_jpeg(file: &str) -> Option<Result<String, String>> {
 /// One page of a PDF as a PNG for the preview: macOS draws it itself (PDFKit), elsewhere
 /// poppler's pdftoppm, which comes with CUPS.
 pub fn render_page(pdf: &str, page: u32, png: &str) -> Result<(), String> {
+    let tmp = crate::unique_tmp(std::path::Path::new(png), "png");
+    let tmp_str = tmp.to_string_lossy();
     #[cfg(target_os = "macos")]
-    return jxa(RENDER_JS, &[pdf, &page.to_string(), png]).map(drop).map_err(|e| format!("Preview: {e}"));
+    let res = jxa(RENDER_JS, &[pdf, &page.to_string(), &tmp_str]).map(drop).map_err(|e| format!("Preview: {e}"));
     #[cfg(not(target_os = "macos"))]
-    {
+    let res = {
         let n = page.to_string();
-        let prefix = png.trim_end_matches(".png");
+        let prefix = tmp_str.trim_end_matches(".png");
         run("pdftoppm", &["-f", &n, "-l", &n, "-r", "100", "-png", "-singlefile", pdf, prefix])
             .map(drop)
             .map_err(|e| format!("Preview needs pdftoppm (poppler): {e}"))
+    };
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
+    if std::fs::rename(&tmp, png).is_err() {
+        let bytes = std::fs::read(&tmp).map_err(|e| format!("{png}: {e}"))?;
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(png, bytes).map_err(|e| format!("{png}: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Hosts of the network printers in CUPS, to try as eSCL scanners.
@@ -634,6 +734,8 @@ fn cups_copy_of_the_state() {
     assert_eq!(state.ink, [(0x00FFFF, 80, false), (0, -1, false)]);
     assert_eq!(state.problems, ["media-jam", "stopped"]);
     assert_eq!(printer_label("q", out), "Tank");
+    assert_eq!(format_printer_label("q", Some(""), Some(""), None), "q");
+    assert_eq!(format_printer_label("q", Some("q"), Some("HP - IPP Everywhere"), Some("ipp://10.0.0.2/ipp/print")), "HP (10.0.0.2)");
     assert_eq!(cups_state("printer-info=x"), PrinterState::default());
 }
 
@@ -661,6 +763,26 @@ fn the_feeder_source_comes_from_scanimage() {
     assert_eq!(adf_source("    --source=Flatbed|Automatic Document Feeder [Flatbed]").as_deref(), Some("Automatic Document Feeder"));
     assert_eq!(adf_source("    --source=Flatbed|Transparency Adapter [Flatbed]"), None);
     assert_eq!(adf_source("Options:\n    --mode=Color|Gray"), None);
+}
+
+#[test]
+fn job_progress_picks_matching_printer_job_and_sheet_fallback() {
+    let job_a: IppAttributes = [
+        ("job-name".into(), vec![IppValue::Text("a.pdf".into())]),
+        ("job-impressions-completed".into(), vec![IppValue::Int(0)]),
+        ("job-media-sheets-completed".into(), vec![IppValue::Int(3)]),
+    ]
+    .into();
+    let job_b: IppAttributes = [
+        ("job-name".into(), vec![IppValue::Text("b.pdf".into())]),
+        ("job-impressions-completed".into(), vec![IppValue::Int(2)]),
+    ]
+    .into();
+    let jobs = [job_a.clone(), job_b.clone()];
+    let matched = pick_printer_job(&jobs, Some("b.pdf")).unwrap();
+    assert_eq!(completed_pages(matched), Some(2));
+    assert_eq!(completed_pages(&job_a), Some(3));
+    assert!(pick_printer_job(&[job_b], Some("other.pdf")).is_none());
 }
 
 #[test]

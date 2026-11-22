@@ -2,13 +2,20 @@ use crate::i18n::{extra, fill, t};
 use crate::pet::{Act, Mood, Work};
 use crate::sound::Sound;
 use crate::{i18n, pet, sound};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, Frame, Key, Layout, Margin, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+use egui::{
+    self, Align, Color32, ColorImage, CornerRadius, Frame, Key, Layout, Margin, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
+};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use eframe::{egui_wgpu, wgpu};
 use printertui::*;
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const RECENT: usize = 5;
@@ -80,8 +87,6 @@ struct Palette {
     yellow: Color32,
     red: Color32,
     green: Color32,
-    chip_bg: Color32,
-    chip_fg: Color32,
 }
 
 impl Palette {
@@ -105,8 +110,6 @@ impl Palette {
             yellow: Color32::from_rgb(255, 215, 95),
             red: Color32::from_rgb(255, 95, 95),
             green: Color32::from_rgb(135, 215, 135),
-            chip_bg: Color32::from_rgb(45, 48, 58),
-            chip_fg: Color32::from_rgb(220, 224, 234),
         }
     }
 
@@ -130,13 +133,11 @@ impl Palette {
             yellow: Color32::from_rgb(184, 110, 0),
             red: Color32::from_rgb(214, 54, 54),
             green: Color32::from_rgb(42, 143, 74),
-            chip_bg: Color32::from_rgb(226, 230, 240),
-            chip_fg: Color32::from_rgb(45, 50, 64),
         }
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, any(target_os = "windows", target_os = "macos")))]
 fn attach_parent_console() {
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -147,9 +148,10 @@ fn attach_parent_console() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), any(target_os = "windows", target_os = "macos")))]
 fn attach_parent_console() {}
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn print_help() {
     println!(
         "\
@@ -168,6 +170,7 @@ order.",
     );
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -210,6 +213,7 @@ pub fn main() -> eframe::Result {
     run(scan, file, dummy)
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn run(scan: bool, file: String, dummy: bool) -> eframe::Result {
     let (icon_w, icon_h, icon_rgba) = pet::icon_rgba();
     let icon = egui::IconData {
@@ -291,9 +295,37 @@ fn setup_fonts(ctx: &egui::Context, include_intl: bool) {
     }
     if include_intl {
         for (name, candidates) in [
-            ("fb_indic", &["nirmala.ttc", "nirmala.ttf"][..]),
-            ("fb_cjk", &["msyh.ttc", "yugothr.ttc", "meiryo.ttc", "pingfang.ttc"][..]),
-            ("fb_tahoma", &["tahoma.ttf"][..]),
+            (
+                "fb_indic",
+                &[
+                    "nirmala.ttc",
+                    "nirmala.ttf",
+                    "kohinoor.ttc",
+                    "notosansdevanagari-regular.ttf",
+                ][..],
+            ),
+            (
+                "fb_beng",
+                &["kohinoorbangla.ttc", "notosansbengali-regular.ttf"][..],
+            ),
+            (
+                "fb_cjk",
+                &[
+                    "msyh.ttc",
+                    "yugothr.ttc",
+                    "meiryo.ttc",
+                    "pingfang.ttc",
+                    "notosanscjk-regular.ttc",
+                ][..],
+            ),
+            (
+                "fb_arabic",
+                &[
+                    "tahoma.ttf",
+                    "geezapro.ttc",
+                    "notosansarabic-regular.ttf",
+                ][..],
+            ),
         ] {
             if let Some(bytes) = find_font(candidates) {
                 fonts
@@ -328,6 +360,9 @@ fn font_dirs() -> Vec<std::path::PathBuf> {
         std::path::PathBuf::from("/System/Library/Fonts"),
         std::path::PathBuf::from("/System/Library/Fonts/Supplemental"),
         std::path::PathBuf::from("/Library/Fonts"),
+        std::path::PathBuf::from("/usr/share/fonts/noto"),
+        std::path::PathBuf::from("/usr/share/fonts/noto-cjk"),
+        std::path::PathBuf::from("/usr/share/fonts/TTF"),
     ]);
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(std::path::PathBuf::from(home).join("Library/Fonts"));
@@ -477,12 +512,15 @@ struct ViewKey {
     scale: u32,
     paper: &'static str,
     per_sheet: u32,
+    color: bool,
     idx: usize,
 }
 
 struct PrintView {
     idx: usize,
     count: usize,
+    page_num: u32,
+    total_pages: u32,
     title: String,
     image: ColorImage,
     texture: Option<TextureHandle>,
@@ -525,6 +563,8 @@ struct GuiApp {
     printers: Vec<String>,
     labels: Vec<String>,
     duplex_caps: Vec<bool>,
+    printer_pref: String,
+    loading: Option<mpsc::Receiver<Done>>,
     state: Option<(String, PrinterState)>,
     checking: Option<mpsc::Receiver<Done>>,
     polling: Option<mpsc::Receiver<Done>>,
@@ -549,6 +589,8 @@ struct GuiApp {
     graphics_pref: String,
     scan_folder: String,
     view: Option<(ViewKey, Result<PrintView, String>)>,
+    last_preview: Option<(String, PrintView)>,
+    view_retry_after: Option<Instant>,
     viewing: Option<(ViewKey, mpsc::Receiver<Done>)>,
     view_file: usize,
     view_page: usize,
@@ -576,9 +618,49 @@ struct GuiApp {
     act: Act,
     printing: Vec<(String, u32, u32)>,
     modal: Modal,
-    config_cache: String,
     intl_fonts_loaded: bool,
     text_focused: bool,
+}
+
+fn gui_title(raw: &str) -> String {
+    raw.rsplit_once(['(', '（'])
+        .map_or(raw, |(head, _)| head)
+        .trim()
+        .to_string()
+}
+
+fn gui_clean(raw: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("Enter =")
+            || trimmed.contains("Esc =")
+            || trimmed.contains("H/L")
+            || trimmed.contains("dd ")
+        {
+            continue;
+        }
+        lines.push(line);
+    }
+    let joined = lines.join("\n").trim().to_string();
+    let base = if joined.is_empty() { raw } else { &joined };
+    base.replace(" → a", "").replace(" ← a", "")
+}
+
+fn first_sentence(raw: &str) -> &str {
+    for (idx, ch) in raw.char_indices() {
+        if matches!(ch, '.' | '。' | '।') {
+            return &raw[..idx + ch.len_utf8()];
+        }
+    }
+    raw
+}
+
+fn first_clause(raw: &str) -> String {
+    match raw.find([',', '，', '،']) {
+        Some(idx) => format!("{}.", raw[..idx].trim()),
+        None => raw.to_string(),
+    }
 }
 
 fn task(work: impl FnOnce() -> Done + Send + 'static) -> mpsc::Receiver<Done> {
@@ -600,12 +682,19 @@ fn finished(rx: &mpsc::Receiver<Done>) -> Option<Done> {
 }
 
 fn decode_color_image(path: &str) -> Result<ColorImage, String> {
+    decode_color_image_opts(path, false)
+}
+
+fn decode_color_image_opts(path: &str, grayscale: bool) -> Result<ColorImage, String> {
     let reader = image::ImageReader::open(path)
         .and_then(|r| r.with_guessed_format())
         .map_err(|e| format!("{path}: {e}"))?;
     let mut img = reader.decode().map_err(|e| format!("{path}: {e}"))?;
     if img.width() > 1400 || img.height() > 1800 {
         img = img.resize(1400, 1800, image::imageops::FilterType::Triangle);
+    }
+    if grayscale {
+        img = image::DynamicImage::ImageLuma8(img.to_luma8());
     }
     let rgba = img.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
@@ -670,10 +759,12 @@ fn render_view(k: &ViewKey) -> Result<PrintView, String> {
         );
         (png, title)
     };
-    let image = decode_color_image(&png)?;
+    let image = decode_color_image_opts(&png, !k.color)?;
     Ok(PrintView {
         idx,
         count: sheets.len(),
+        page_num: sheets[idx][0],
+        total_pages: total,
         title,
         image,
         texture: None,
@@ -819,16 +910,191 @@ fn default_paper() -> usize {
     }
 }
 
+struct BatchOpts {
+    pages_spec: String,
+    reverse: bool,
+    reverse_back: bool,
+    auto: bool,
+    duplex: bool,
+    use_range: bool,
+    dummy: bool,
+}
+
+enum PreparedPrint {
+    DummyDuplex(Vec<String>),
+    DummyDuplexNoRange(Vec<String>),
+    Direct {
+        jobs: Vec<(Job, usize, Option<String>)>,
+    },
+    Flip {
+        front_jobs: Vec<(Job, usize, String)>,
+        modal: Modal,
+        wait_msg: String,
+    },
+    Done {
+        front_jobs: Vec<(Job, usize, String)>,
+        msg: String,
+    },
+}
+
+fn build_batch_jobs(
+    template: &Job,
+    pdfs: Vec<String>,
+    pages_spec: &str,
+    reverse: bool,
+    auto: bool,
+    use_range: bool,
+) -> Result<Vec<(Job, usize)>, String> {
+    let pages = if use_range { pages_spec.trim() } else { "" };
+    let all = pages.is_empty() || pages == "all";
+    let pdfs: Vec<String> = if reverse && !auto {
+        pdfs.into_iter().rev().collect()
+    } else {
+        pdfs
+    };
+    let mut jobs = Vec::with_capacity(pdfs.len());
+    for p in &pdfs {
+        let total = page_count(p);
+        let range = if all {
+            None
+        } else {
+            Some(parse_ranges(pages, total.ok_or(t().unreadable_pdf)?)?)
+        };
+        let n = range.as_ref().map_or(total.unwrap_or(1) as usize, Vec::len);
+        let job = Job {
+            file: p.clone(),
+            pages: range.map(|r| join(&r)),
+            reverse: reverse && !auto,
+            sides: auto,
+            ..template.clone()
+        };
+        jobs.push((job, n));
+    }
+    Ok(jobs)
+}
+
+fn prepare_duplex_step_bg(
+    template: &Job,
+    files: Vec<String>,
+    mut i: usize,
+    mut done: String,
+    opts: &BatchOpts,
+    front_jobs: &mut Vec<(Job, usize, String)>,
+) -> Result<PreparedPrint, String> {
+    while let Some(file) = files.get(i) {
+        i += 1;
+        let head = if files.len() > 1 {
+            fill(
+                t().file_of,
+                &[("i", &i), ("n", &files.len()), ("name", &name(file))],
+            ) + "\n"
+        } else {
+            String::new()
+        };
+        let total = page_count(file).ok_or(t().unreadable_pdf)?;
+        let pages = parse_ranges(if opts.use_range { &opts.pages_spec } else { "" }, total)?;
+        let (pdf, front, back) = prepare_duplex(file, total, &pages, template.per_sheet as usize)?;
+        let front_job = Job {
+            file: pdf.clone(),
+            pages: Some(join(&front)),
+            reverse: false,
+            sides: false,
+            ..template.clone()
+        };
+        let id = submit(&front_job)?;
+        front_jobs.push((front_job, front.len(), id.clone()));
+        if back.is_empty() {
+            done += &format!("{head}{}\n\n", fill(t().one_page, &[("id", &job_no(&id))]));
+            continue;
+        }
+        let sent = fill(t().front_sent, &[("id", &job_no(&id))]);
+        let steps = format!("{done}{head}{sent}\n\n{}", t().flip_steps);
+        let wait_msg = format!("{done}{head}{sent}\n\n{}", t().printing_front);
+        let job = Some(job_id(&id).unwrap_or_default().to_string());
+        let back_job = Job {
+            file: pdf,
+            pages: Some(join(&back)),
+            reverse: opts.reverse_back,
+            sides: false,
+            ..template.clone()
+        };
+        return Ok(PreparedPrint::Flip {
+            front_jobs: std::mem::take(front_jobs),
+            modal: Modal::Flip {
+                job,
+                steps,
+                back: (back_job, back.len()),
+                files,
+                next: i,
+                use_range: opts.use_range,
+            },
+            wait_msg,
+        });
+    }
+    Ok(PreparedPrint::Done {
+        front_jobs: std::mem::take(front_jobs),
+        msg: done.trim_end().to_string(),
+    })
+}
+
+fn prepare_pdfs_bg(
+    template: &Job,
+    pdfs: Vec<String>,
+    opts: &BatchOpts,
+) -> Result<PreparedPrint, String> {
+    if opts.duplex && !opts.auto {
+        let range_str = if opts.use_range {
+            opts.pages_spec.as_str()
+        } else {
+            ""
+        };
+        for f in &pdfs {
+            let total = page_count(f).ok_or(t().unreadable_pdf)?;
+            parse_ranges(range_str, total)?;
+        }
+        if opts.dummy {
+            return Ok(if opts.use_range {
+                PreparedPrint::DummyDuplex(pdfs)
+            } else {
+                PreparedPrint::DummyDuplexNoRange(pdfs)
+            });
+        }
+        let mut front_jobs = Vec::new();
+        return prepare_duplex_step_bg(template, pdfs, 0, String::new(), opts, &mut front_jobs);
+    }
+    let jobs = build_batch_jobs(
+        template,
+        pdfs,
+        &opts.pages_spec,
+        opts.reverse,
+        opts.auto,
+        opts.use_range,
+    )?;
+    if opts.dummy {
+        return Ok(PreparedPrint::Direct {
+            jobs: jobs.into_iter().map(|(j, n)| (j, n, None)).collect(),
+        });
+    }
+    let mut submitted = Vec::with_capacity(jobs.len());
+    for (job, n) in jobs {
+        let out = submit(&job)?;
+        submitted.push((job, n, Some(out)));
+    }
+    Ok(PreparedPrint::Direct { jobs: submitted })
+}
+
 impl GuiApp {
     fn new_state(scan: bool, file: String, dummy: bool) -> Self {
         let mut app = Self {
             dummy,
             dummy_jobs: Vec::new(),
             dummy_next_job: 1,
-            backend: if dummy { None } else { backend_problem() },
+            backend: None,
             printers: Vec::new(),
             labels: Vec::new(),
             duplex_caps: Vec::new(),
+            printer_pref: String::new(),
+            loading: None,
             state: None,
             checking: None,
             polling: None,
@@ -853,6 +1119,8 @@ impl GuiApp {
             graphics_pref: "auto".into(),
             scan_folder: String::new(),
             view: None,
+            last_preview: None,
+            view_retry_after: None,
             viewing: None,
             view_file: 0,
             view_page: 0,
@@ -880,7 +1148,6 @@ impl GuiApp {
             act: Act::Idle,
             printing: Vec::new(),
             modal: Modal::None,
-            config_cache: String::new(),
             intl_fonts_loaded: false,
             text_focused: false,
         };
@@ -888,8 +1155,6 @@ impl GuiApp {
             app.printers = vec![DUMMY_QUEUE.into()];
             app.duplex_caps = vec![false];
             app.state = Some((DUMMY_QUEUE.into(), dummy_state()));
-        } else {
-            app.set_printers(printers());
         }
         if !cfg!(test)
             && let Some(text) = config_path().and_then(|p| std::fs::read_to_string(p).ok())
@@ -897,19 +1162,53 @@ impl GuiApp {
             for (k, v) in parse_config(&text) {
                 app.apply(k, v);
             }
-            app.config_cache = text;
         }
         app.apply_lang_and_demo();
         app.save_as = default_scan_name(&app.scan_folder);
         if dummy {
             app.status = extra().demo_status.into();
-        } else if app.printers.is_empty() {
-            app.status = backend_text(app.backend).unwrap_or_else(|| t().no_printers.into());
+        } else if !cfg!(test) {
+            app.load_printers();
         }
         if app.tab == Tab::Scan && app.scanners.is_none() {
             app.find_scanners(false);
         }
         app
+    }
+
+    fn load_printers(&mut self) {
+        self.loading = Some(task(|| {
+            let backend = backend_problem();
+            let list = if backend.is_none() {
+                printers()
+            } else {
+                Vec::new()
+            };
+            let labels = printer_labels(&list);
+            let duplex_caps = list.iter().map(|q| supports_duplex(q)).collect();
+            Box::new(move |app: &mut GuiApp| {
+                app.backend = backend;
+                app.printers = list;
+                app.labels = labels;
+                app.duplex_caps = duplex_caps;
+                app.select_printer_pref();
+                if app.printers.is_empty() && app.status.is_empty() {
+                    app.status = backend_text(app.backend).unwrap_or_else(|| t().no_printers.into());
+                }
+            })
+        }));
+    }
+
+    fn select_printer_pref(&mut self) {
+        if !self.printer_pref.is_empty() {
+            self.printer = self
+                .printers
+                .iter()
+                .position(|p| p == &self.printer_pref)
+                .unwrap_or(0);
+        } else if self.printer >= self.printers.len() {
+            self.printer = 0;
+        }
     }
 
     fn set_printers(&mut self, list: Vec<String>) {
@@ -930,6 +1229,7 @@ impl GuiApp {
         let b = v.parse().ok();
         match key {
             "printer" => {
+                self.printer_pref = v.to_string();
                 self.printer = self
                     .printers
                     .iter()
@@ -1049,7 +1349,9 @@ impl GuiApp {
             "printer={}\ncolor={}\nduplex={}\nreverse_back={}\nreverse={}\npaper={}\ncopies={}\nper_sheet={}\nscale={}\nquality={}\n\
              scanner={}\nscan_source={}\nscan_mode={}\nscan_dpi={}\nscan_format={}\n\
              lang={}\ntheme={}\nvolume={}\nmascot={}\ngraphics={}\nscan_folder={}\n",
-            self.printers.get(self.printer).map_or("", String::as_str),
+            self.printers
+                .get(self.printer)
+                .map_or(self.printer_pref.as_str(), String::as_str),
             self.color,
             self.duplex,
             self.reverse_back,
@@ -1083,14 +1385,11 @@ impl GuiApp {
     fn save(&mut self) -> std::io::Result<()> {
         let path = config_path().ok_or(std::io::Error::other("Config path unavailable"))?;
         std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
-        let text = self.config_text();
-        self.config_cache = text.clone();
-        std::fs::write(path, text)
+        std::fs::write(path, self.config_text())
     }
 
     fn save_settings(&mut self) {
         if self.dummy {
-            self.config_cache = self.config_text();
             return;
         }
         if let Err(e) = self.save() {
@@ -1177,22 +1476,34 @@ impl GuiApp {
         match self.tab {
             Tab::Settings => match self.focused_row {
                 C_LANG => t().lang_chat.into(),
-                C_THEME => t().theme_chat.into(),
+                C_THEME => {
+                    let auto_label = t().themes[0]
+                        .split(['(', '（'])
+                        .next()
+                        .unwrap_or(t().themes[0])
+                        .trim();
+                    format!("{auto_label} · {} · {}", t().themes[1], t().themes[2])
+                }
                 C_VOLUME if sound::volume() == 0 => t().muted_chat.into(),
                 C_VOLUME => t().volume_chat.into(),
                 C_MASCOT => t().mascot_chat.into(),
-                _ => t().folder_chat.into(),
+                _ => first_sentence(t().folder_chat).into(),
             },
             Tab::Scan => {
                 let kept = self.scans.iter().filter(|p| p.keep).count();
                 let feeder = self.scan_source == 1;
                 match self.focused_row {
                     S_SCANNER if self.scanners.as_ref().is_some_and(Vec::is_empty) => {
-                        t().no_scanner_yet.into()
+                        first_sentence(t().no_scanner_yet).into()
                     }
-                    S_SCANNER => t().search_again.into(),
+                    S_SCANNER => {
+                        self.scanners
+                            .as_ref()
+                            .and_then(|l| l.get(self.scanner))
+                            .map_or_else(|| t().scan_labels[0].into(), |(_, d)| d.clone())
+                    }
                     S_SOURCE if feeder => t().source_chat.into(),
-                    S_SOURCE => t().scan_chat.into(),
+                    S_SOURCE => t().scan_sources[0].into(),
                     S_MODE => fill(t().mode_chat, &[("mode", &t().scan_modes[self.scan_mode])]),
                     S_DPI if SCAN_DPI[self.scan_dpi] >= 600 => {
                         n(t().dpi_high, &SCAN_DPI[self.scan_dpi])
@@ -1200,11 +1511,22 @@ impl GuiApp {
                     S_DPI => n(t().dpi_chat, &SCAN_DPI[self.scan_dpi]),
                     S_FORMAT if SCAN_FORMATS[self.scan_format] == "OCR" => t().ocr_chat.into(),
                     S_FORMAT => t().format_chat.into(),
-                    S_SAVE_AS => t().save_as_chat.into(),
+                    S_SAVE_AS => first_sentence(t().save_as_chat).into(),
                     S_SCAN if feeder => t().source_chat.into(),
-                    S_SCAN => t().scan_chat.into(),
+                    S_SCAN => t().btn_scan.into(),
                     S_PAGE if self.scans.is_empty() => t().pages_here.into(),
-                    S_PAGE => t().page_keys.into(),
+                    S_PAGE => {
+                        let p = &self.scans[self.cur.min(self.scans.len() - 1)];
+                        format!(
+                            "{} · {} · {}",
+                            fill(
+                                t().preview_scan,
+                                &[("n", &(self.cur + 1)), ("all", &self.scans.len())]
+                            ),
+                            t().filters[p.filter],
+                            if p.keep { t().keep } else { t().not_saved.trim() }
+                        )
+                    }
                     S_SAVE if kept == 0 => t().nothing_to_save.into(),
                     S_SAVE if kept == 1 => t().ready_one.into(),
                     S_SAVE => n(t().ready_many, &kept),
@@ -1215,6 +1537,7 @@ impl GuiApp {
                 }
             }
             Tab::Print => match self.focused_row {
+                R_PRINTER if self.loading.is_some() => format!("{}…", t().searching_printers),
                 R_PRINTER if self.printers.is_empty() => t().no_printer_yet.into(),
                 R_PRINTER if self.printer_state().is_some_and(|s| s.ink.iter().any(|i| i.2)) => {
                     t().ink_low.into()
@@ -1229,15 +1552,30 @@ impl GuiApp {
                             .map_or(t().your_printer, String::as_str),
                     )],
                 ),
-                R_FILE if self.file.is_empty() => t().feed_me.into(),
-                R_FILE => t().other_files.into(),
+                R_FILE if self.file.trim().is_empty() => first_sentence(t().feed_me).into(),
+                R_FILE => {
+                    let files = split_files(&self.file);
+                    let names: Vec<&str> = files.iter().map(|f| name(f)).collect();
+                    if files.len() == 1 {
+                        names[0].into()
+                    } else {
+                        fill(t().files, &[("n", &files.len()), ("names", &names.join(", "))])
+                    }
+                }
                 R_COLOR if self.color => t().colors.into(),
                 R_COLOR => t().grayscale_chat.into(),
                 R_SIDES if self.duplex => t().duplex_chat.into(),
                 R_SIDES => t().one_side.into(),
                 R_ORDER if !self.duplex => t().order_chat.into(),
                 R_ORDER => t().back_order_chat.into(),
-                R_PAGES => t().pages_chat.into(),
+                R_PAGES => {
+                    let cur = if self.pages.trim().is_empty() {
+                        t().all
+                    } else {
+                        self.pages.trim()
+                    };
+                    format!("{}: {cur}", t().labels[R_PAGES])
+                }
                 R_PAPER => fill(t().paper_chat, &[("paper", &PAPERS[self.paper])]),
                 R_COPIES if self.copies >= 10 => n(t().copies_lots, &self.copies),
                 R_COPIES if self.copies == 1 => t().copies_one.into(),
@@ -1252,9 +1590,18 @@ impl GuiApp {
                     s => n(t().scale_small, &s),
                 },
                 R_QUALITY => t().quality_chat[self.quality].into(),
-                R_PRINT => t().print_chat.into(),
+                R_PRINT => fill(
+                    t().at_service,
+                    &[(
+                        "name",
+                        &self
+                            .labels
+                            .get(self.printer)
+                            .map_or(t().your_printer, String::as_str),
+                    )],
+                ),
                 R_ADD => t().add_chat.into(),
-                _ => t().queue_chat.into(),
+                _ => first_clause(t().queue_chat),
             },
         }
     }
@@ -1292,7 +1639,15 @@ impl GuiApp {
         Ok(files)
     }
 
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     fn print_now_headless(&mut self) -> Result<String, String> {
+        if !self.dummy && self.printers.is_empty() {
+            self.backend = backend_problem();
+            if self.backend.is_none() {
+                self.set_printers(printers());
+                self.select_printer_pref();
+            }
+        }
         if self.printers.is_empty()
             && let Some(msg) = backend_text(self.backend)
         {
@@ -1308,41 +1663,13 @@ impl GuiApp {
             .iter()
             .map(|f| printable(f, scale, paper))
             .collect::<Result<_, _>>()?;
-        let jobs = self.prepare_batch(pdfs, auto, true)?;
+        let template = self.job("", None, false, true);
+        let jobs = build_batch_jobs(&template, pdfs, &self.pages, self.reverse, auto, true)?;
         let mut out = Vec::new();
         for (job, _) in &jobs {
             out.push(submit(job)?);
         }
         Ok(out.join("\n"))
-    }
-
-    fn prepare_batch(
-        &self,
-        pdfs: Vec<String>,
-        auto: bool,
-        use_range: bool,
-    ) -> Result<Vec<(Job, usize)>, String> {
-        let pages = if use_range { self.pages.trim() } else { "" };
-        let all = pages.is_empty() || pages == "all";
-        let pdfs: Vec<String> = if self.reverse && !auto {
-            pdfs.into_iter().rev().collect()
-        } else {
-            pdfs
-        };
-        let mut jobs = Vec::with_capacity(pdfs.len());
-        for p in &pdfs {
-            let total = page_count(p);
-            let range = if all {
-                None
-            } else {
-                Some(parse_ranges(pages, total.ok_or(t().unreadable_pdf)?)?)
-            };
-            let n = range.as_ref().map_or(total.unwrap_or(1) as usize, Vec::len);
-            let mut job = self.job(p, range.map(|r| join(&r)), self.reverse && !auto, true);
-            job.sides = auto;
-            jobs.push((job, n));
-        }
-        Ok(jobs)
     }
 
     fn remember(&mut self, files: &[String]) {
@@ -1392,10 +1719,7 @@ impl GuiApp {
             sound::play(Sound::Print);
         }
         self.status = match res {
-            Ok(s) if self.dummy => {
-                self.config_cache = self.config_text();
-                s
-            }
+            Ok(s) if self.dummy => s,
             Ok(s) => match self.save() {
                 Ok(()) => s,
                 Err(e) => format!("{s}\n\n{}", fill(t().settings_not_saved, &[("e", &e)]))
@@ -1406,6 +1730,42 @@ impl GuiApp {
         };
     }
 
+    fn apply_prepared_print(&mut self, prep: PreparedPrint) -> Result<String, String> {
+        match prep {
+            PreparedPrint::DummyDuplex(pdfs) => self.duplex_batch(pdfs, 0, String::new(), true),
+            PreparedPrint::DummyDuplexNoRange(pdfs) => {
+                self.duplex_batch(pdfs, 0, String::new(), false)
+            }
+            PreparedPrint::Direct { jobs } => {
+                for (job, n, out) in jobs {
+                    if let Some(id) = out {
+                        self.follow(&id, &job, n);
+                    } else {
+                        self.send(&job, n)?;
+                    }
+                }
+                Ok(String::new())
+            }
+            PreparedPrint::Flip {
+                front_jobs,
+                modal,
+                wait_msg,
+            } => {
+                for (job, n, out) in front_jobs {
+                    self.follow(&out, &job, n);
+                }
+                self.modal = modal;
+                Ok(wait_msg)
+            }
+            PreparedPrint::Done { front_jobs, msg } => {
+                for (job, n, out) in front_jobs {
+                    self.follow(&out, &job, n);
+                }
+                Ok(msg)
+            }
+        }
+    }
+
     fn try_print(&mut self) {
         if self.busy.is_some() {
             return;
@@ -1414,34 +1774,31 @@ impl GuiApp {
             Ok(f) => f,
             Err(e) => return self.show(Err(e)),
         };
+        let template = self.job("", None, false, true);
         let (scale, paper) = (SCALES[self.scale], PAPERS[self.paper]);
+        let opts = BatchOpts {
+            pages_spec: self.pages.clone(),
+            reverse: self.reverse,
+            reverse_back: self.reverse_back,
+            auto: self.auto_duplex(),
+            duplex: self.duplex,
+            use_range: true,
+            dummy: self.dummy,
+        };
         self.spawn(t().preparing, move || {
-            let pdfs: Result<Vec<String>, String> =
-                files.iter().map(|f| printable(f, scale, paper)).collect();
+            let res = files
+                .iter()
+                .map(|f| printable(f, scale, paper))
+                .collect::<Result<Vec<String>, String>>()
+                .and_then(|pdfs| prepare_pdfs_bg(&template, pdfs, &opts));
             Box::new(move |app: &mut GuiApp| {
-                let res = pdfs.and_then(|p| app.send_pdfs(p, true));
+                let res = res.and_then(|prep| app.apply_prepared_print(prep));
                 if res.is_ok() {
                     app.remember(&files);
                 }
                 app.show(res);
             })
         });
-    }
-
-    fn send_pdfs(&mut self, pdfs: Vec<String>, use_range: bool) -> Result<String, String> {
-        let auto = self.auto_duplex();
-        if self.duplex && !auto {
-            let range_str = if use_range { self.pages.as_str() } else { "" };
-            for f in &pdfs {
-                let total = page_count(f).ok_or(t().unreadable_pdf)?;
-                parse_ranges(range_str, total)?;
-            }
-            return self.duplex_batch(pdfs, 0, String::new(), use_range);
-        }
-        for (job, n) in self.prepare_batch(pdfs, auto, use_range)? {
-            self.send(&job, n)?;
-        }
-        Ok(String::new())
     }
 
     fn duplex_batch(
@@ -1511,6 +1868,54 @@ impl GuiApp {
             fill(t().back_sent, &[("id", &job_no(&id))]) + "\n\n",
             use_range,
         )
+    }
+
+    fn submit_back_side(&mut self) {
+        if self.dummy {
+            let res = self.back_side();
+            self.show(res);
+            return;
+        }
+        if self.busy.is_some() {
+            return;
+        }
+        let Modal::Flip {
+            back,
+            files,
+            next,
+            use_range,
+            ..
+        } = std::mem::replace(&mut self.modal, Modal::None)
+        else {
+            return;
+        };
+        let template = self.job("", None, false, true);
+        let opts = BatchOpts {
+            pages_spec: self.pages.clone(),
+            reverse: self.reverse,
+            reverse_back: self.reverse_back,
+            auto: self.auto_duplex(),
+            duplex: self.duplex,
+            use_range,
+            dummy: false,
+        };
+        self.spawn(t().preparing, move || {
+            let res = submit(&back.0).and_then(|id| {
+                let mut front_jobs = vec![(back.0, back.1, id.clone())];
+                prepare_duplex_step_bg(
+                    &template,
+                    files,
+                    next,
+                    fill(t().back_sent, &[("id", &job_no(&id))]) + "\n\n",
+                    &opts,
+                    &mut front_jobs,
+                )
+            });
+            Box::new(move |app: &mut GuiApp| {
+                let res = res.and_then(|prep| app.apply_prepared_print(prep));
+                app.show(res);
+            })
+        });
     }
 
     fn apply_job_states(&mut self, states: Vec<(i32, u32)>) {
@@ -1958,6 +2363,16 @@ impl GuiApp {
             SCALES[self.scale],
             PAPERS[self.paper],
         );
+        let template = self.job("", None, false, true);
+        let opts = BatchOpts {
+            pages_spec: self.pages.clone(),
+            reverse: self.reverse,
+            reverse_back: self.reverse_back,
+            auto: self.auto_duplex(),
+            duplex: self.duplex,
+            use_range: false,
+            dummy: self.dummy,
+        };
         self.spawn(t().printing_copy, move || {
             let res = images_to_pdf(&files, dpi, &[])
                 .and_then(|data| {
@@ -1966,9 +2381,10 @@ impl GuiApp {
                     }
                     std::fs::write(&pdf, data).map_err(|e| format!("{}: {e}", pdf.display()))
                 })
-                .and_then(|_| printable(&pdf.to_string_lossy(), scale, paper));
+                .and_then(|_| printable(&pdf.to_string_lossy(), scale, paper))
+                .and_then(|file| prepare_pdfs_bg(&template, vec![file], &opts));
             Box::new(move |app: &mut GuiApp| {
-                let res = res.and_then(|file| app.send_pdfs(vec![file], false));
+                let res = res.and_then(|prep| app.apply_prepared_print(prep));
                 app.show(res);
             })
         });
@@ -2039,6 +2455,10 @@ impl GuiApp {
     }
 
     fn poll_background(&mut self) {
+        if let Some(done) = self.loading.as_ref().and_then(finished) {
+            self.loading = None;
+            done(self);
+        }
         if let Some(done) = self.busy.as_ref().and_then(|(_, rx)| finished(rx)) {
             self.busy = None;
             done(self);
@@ -2079,26 +2499,80 @@ impl GuiApp {
             let files = split_files(&self.file);
             self.view_file = self.view_file.min(files.len().saturating_sub(1));
             if let Some(file) = files.get(self.view_file).map(|f| expand_home(f)) {
+                if self
+                    .last_preview
+                    .as_ref()
+                    .is_some_and(|(prev_file, _)| *prev_file != file)
+                {
+                    self.last_preview = None;
+                }
+                let pages_spec = if self.text_focused
+                    && !self.pages.trim().is_empty()
+                    && self.pages.trim() != "all"
+                    && parse_ranges(&self.pages, 999_999).is_err()
+                {
+                    self.view
+                        .as_ref()
+                        .filter(|(k, res)| k.file == file && res.is_ok())
+                        .map_or_else(String::new, |(k, _)| k.pages.clone())
+                } else {
+                    self.pages.clone()
+                };
                 let key = ViewKey {
                     file,
-                    pages: self.pages.clone(),
+                    pages: pages_spec,
                     scale: SCALES[self.scale],
                     paper: PAPERS[self.paper],
                     per_sheet: PER_SHEET[self.per_sheet],
+                    color: self.color,
                     idx: self.view_page,
                 };
-                if !self.view.as_ref().is_some_and(|(k, _)| *k == key) && self.viewing.is_none() {
+                let same_ok = self
+                    .view
+                    .as_ref()
+                    .is_some_and(|(k, res)| *k == key && res.is_ok());
+                let retry_due = self.view.as_ref().is_some_and(|(k, res)| {
+                    *k == key
+                        && res.is_err()
+                        && self.busy.is_none()
+                        && self
+                            .view_retry_after
+                            .is_some_and(|at| Instant::now() >= at)
+                });
+                let key_changed = !self.view.as_ref().is_some_and(|(k, _)| *k == key);
+                if !same_ok && (key_changed || retry_due) && self.viewing.is_none() {
+                    self.view_retry_after = None;
                     let k = key.clone();
                     self.viewing = Some((
                         key,
                         task(move || {
                             let res = render_view(&k);
-                            Box::new(move |app: &mut GuiApp| app.view = Some((k, res)))
+                            Box::new(move |app: &mut GuiApp| {
+                                if let Ok(ref v) = res {
+                                    if app.view_page == k.idx {
+                                        app.view_page = v.idx;
+                                    }
+                                    app.view_retry_after = None;
+                                    app.last_preview = None;
+                                } else {
+                                    if let Some((old_k, Ok(old_v))) = app.view.take() {
+                                        app.last_preview = Some((old_k.file, old_v));
+                                    }
+                                    app.view_retry_after = if retry_due {
+                                        None
+                                    } else {
+                                        Some(Instant::now() + Duration::from_millis(1200))
+                                    };
+                                }
+                                app.view = Some((k, res));
+                            })
                         }),
                     ));
                 }
             } else {
                 self.view = None;
+                self.last_preview = None;
+                self.view_retry_after = None;
             }
         }
         // Poll active print jobs / Queue modal / Flip front-side every second
@@ -2337,7 +2811,7 @@ impl GuiApp {
             painter.text(
                 card.center(),
                 egui::Align2::CENTER_CENTER,
-                format!("▶  {}", t().feed_me),
+                first_sentence(t().feed_me),
                 egui::FontId::proportional(20.0),
                 p.text,
             );
@@ -2359,11 +2833,13 @@ impl GuiApp {
     }
 
     fn schedule_repaints(&self, ctx: &egui::Context) {
-        let animating = self.busy.is_some()
+        let animating = self.loading.is_some()
+            || self.busy.is_some()
             || self.editing.is_some()
             || self.viewing.is_some()
             || self.checking.is_some()
             || self.polling.is_some()
+            || self.view_retry_after.is_some()
             || !self.printing.is_empty()
             || !self.act.done()
             || self.hop_row.is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(320))
@@ -2375,14 +2851,8 @@ impl GuiApp {
             ctx.request_repaint_after(Duration::from_millis(450));
         }
     }
-}
 
-impl eframe::App for GuiApp {
-    fn on_exit(&mut self) {
-        stop_all();
-    }
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn render_ui(&mut self, ctx: &egui::Context) {
         if !self.intl_fonts_loaded && (self.tab == Tab::Settings || needs_intl_fonts(t().code)) {
             setup_fonts(ctx, true);
             self.intl_fonts_loaded = true;
@@ -2403,7 +2873,7 @@ impl eframe::App for GuiApp {
             )
             .show(ctx, |ui| self.draw_header(ui, p));
 
-        // Bottom bar: key chips + Build #N · DD/MM/YYYY
+        // Bottom bar: clickable quick-action pills + Build #N · DD/MM/YYYY
         egui::TopBottomPanel::bottom("footer")
             .frame(
                 Frame::new()
@@ -2413,7 +2883,7 @@ impl eframe::App for GuiApp {
             )
             .show(ctx, |ui| self.draw_footer(ui, p));
 
-        // Main two-column workspace: Left (Form + Mascot Stage), Right (Live Preview / Config)
+        // Main two-column workspace: Left (Form + Mascot Stage), Right (Live Preview / Settings Defaults)
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(10)))
             .show(ctx, |ui| {
@@ -2421,60 +2891,83 @@ impl eframe::App for GuiApp {
                 let gap = 10.0;
                 let left_w = (avail.x * 0.50).clamp(468.0, 520.0).min(avail.x - 300.0);
                 let right_w = (avail.x - left_w - gap).max(260.0);
+                let origin = ui.cursor().min;
+                let left_rect = Rect::from_min_size(origin, Vec2::new(left_w, avail.y));
+                let right_rect = Rect::from_min_size(
+                    Pos2::new(origin.x + left_w + gap, origin.y),
+                    Vec2::new(right_w, avail.y),
+                );
 
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
+                // LEFT COLUMN: Form card on top, Mascot + Bubble + Ink Tanks below
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(left_rect)
+                        .layout(Layout::top_down(Align::LEFT)),
+                    |ui| {
+                        card_frame(p).show(ui, |ui| {
+                            let left_inner = (left_w - 26.0).max(320.0);
+                            let form_rect =
+                                Rect::from_min_size(ui.cursor().min, Vec2::new(left_inner, avail.y));
+                            ui.allocate_new_ui(
+                                egui::UiBuilder::new()
+                                    .max_rect(form_rect)
+                                    .layout(Layout::top_down(Align::LEFT)),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    match self.tab {
+                                        Tab::Print => {
+                                            self.draw_print_form(ui, p);
+                                            self.draw_print_actions(ui, p);
+                                        }
+                                        Tab::Scan => {
+                                            self.draw_scan_form(ui, p);
+                                            self.draw_scan_actions(ui, p);
+                                        }
+                                        Tab::Settings => self.draw_settings_form(ui, p),
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+                        self.draw_stage(ui, p);
+                    },
+                );
 
-                    // LEFT COLUMN: Form card on top, Mascot + Bubble + Ink Tanks below
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(left_w, avail.y),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            ui.set_max_width(left_w);
-                            card_frame(p).show(ui, |ui| {
-                                let left_inner = (left_w - 26.0).max(320.0);
-                                ui.set_width(left_inner);
-                                ui.set_max_width(left_inner);
-                                ui.spacing_mut().item_spacing.y = 3.0;
-                                match self.tab {
-                                    Tab::Print => self.draw_print_form(ui, p),
-                                    Tab::Scan => self.draw_scan_form(ui, p),
-                                    Tab::Settings => self.draw_settings_form(ui, p),
-                                }
-                            });
-                            ui.add_space(10.0);
-                            self.draw_stage(ui, p);
-                        },
-                    );
-
-                    // RIGHT COLUMN: Live full-height Preview / Config panel
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(right_w, avail.y),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            ui.set_max_width(right_w);
-                            card_frame(p).show(ui, |ui| {
-                                let inner_w = (right_w - 26.0).max(220.0);
-                                ui.set_width(inner_w);
-                                ui.set_max_width(inner_w);
-                                ui.set_min_size(Vec2::new(
-                                    inner_w,
-                                    (avail.y - 22.0).max(200.0),
-                                ));
-                                match self.tab {
-                                    Tab::Print => self.draw_print_preview(ui, ctx, p),
-                                    Tab::Scan => self.draw_scan_preview(ui, ctx, p),
-                                    Tab::Settings => self.draw_config_panel(ui, p),
-                                }
-                            });
-                        },
-                    );
-                });
+                // RIGHT COLUMN: Live full-height Preview / Settings Defaults panel
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(right_rect)
+                        .layout(Layout::top_down(Align::LEFT)),
+                    |ui| {
+                        card_frame(p).show(ui, |ui| {
+                            let inner_w = (right_w - 26.0).max(220.0);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.set_min_size(Vec2::new(inner_w, (avail.y - 22.0).max(200.0)));
+                            match self.tab {
+                                Tab::Print => self.draw_print_preview(ui, ctx, p),
+                                Tab::Scan => self.draw_scan_preview(ui, ctx, p),
+                                Tab::Settings => self.draw_settings_defaults_panel(ui, p),
+                            }
+                        });
+                    },
+                );
             });
 
         self.draw_modal(ctx, p);
         self.handle_file_drop(ctx, p);
         self.schedule_repaints(ctx);
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl eframe::App for GuiApp {
+    fn on_exit(&mut self) {
+        stop_all();
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_ui(ctx);
     }
 }
 
@@ -2549,7 +3042,7 @@ impl GuiApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if subtle_btn(ui, p, "↻")
-                    .on_hover_text(t().search_again)
+                    .on_hover_text(first_sentence(t().search_again))
                     .clicked()
                 {
                     self.refresh_devices();
@@ -2572,49 +3065,96 @@ impl GuiApp {
         });
     }
 
-    fn draw_footer(&self, ui: &mut egui::Ui, p: Palette) {
+    fn draw_footer(&mut self, ui: &mut egui::Ui, p: Palette) {
         let t = t();
         let ex = extra();
-        let hints: &[(&str, &str)] = match self.tab {
-            Tab::Print => &[
-                ("Tab", t.k_print_scan),
-                ("Ctrl+O", t.labels[R_FILE]),
-                ("H/L", t.k_preview_page),
-                ("Ctrl+P", t.btn_print),
-                ("?", ex.k_doctor),
-            ],
-            Tab::Scan if !self.scans.is_empty() => &[
-                ("H/L", t.k_page),
-                ("r/R", t.k_rotate),
-                ("f", t.k_filter),
-                ("x", t.k_keep),
-                ("</>", t.k_move),
-                ("s", t.k_retake),
-            ],
-            Tab::Scan if !self.discarded.is_empty() => {
-                &[("Tab", t.k_print_scan), ("u", t.loaded_last), ("?", ex.k_doctor)]
-            }
-            Tab::Scan => &[("Tab", t.k_print_scan), ("?", ex.k_doctor)],
-            Tab::Settings => &[("Tab", t.k_print_scan), ("?", ex.k_doctor)],
-        };
+        let busy = self.busy.is_some();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for (k, desc) in hints {
-                Frame::new()
-                    .fill(p.chip_bg)
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::symmetric(5, 1))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(*k)
-                                .color(p.chip_fg)
-                                .monospace()
-                                .size(11.0),
-                        );
-                    });
-                ui.label(RichText::new(*desc).color(p.muted).size(11.5));
-                ui.add_space(4.0);
+            match self.tab {
+                Tab::Print => {
+                    if toggle_pill(ui, p, t.labels[R_FILE], false, 22.0).clicked() {
+                        let picked = pick_files();
+                        if !picked.is_empty() {
+                            self.file = picked.join("; ");
+                            self.view_file = 0;
+                            self.view_page = 0;
+                            self.hop(R_FILE);
+                        }
+                    }
+                    if toggle_pill(ui, p, t.k_pick_pages, false, 22.0).clicked() {
+                        self.open_pages();
+                    }
+                    if ui
+                        .add_enabled(!busy, |ui: &mut egui::Ui| {
+                            toggle_pill(ui, p, t.btn_add, false, 22.0)
+                        })
+                        .clicked()
+                    {
+                        self.open_add_printer();
+                    }
+                    if toggle_pill(ui, p, t.btn_queue, !self.printing.is_empty(), 22.0).clicked() {
+                        self.open_queue();
+                    }
+                    if toggle_pill(ui, p, &format!("?  {}", ex.k_doctor), false, 22.0).clicked() {
+                        self.open_doctor();
+                    }
+                }
+                Tab::Scan => {
+                    if ui
+                        .add_enabled(!busy, |ui: &mut egui::Ui| {
+                            toggle_pill(ui, p, t.btn_scan, false, 22.0)
+                        })
+                        .clicked()
+                    {
+                        self.scan_page(false, None);
+                    }
+                    let kept = self.scans.iter().filter(|s| s.keep).count();
+                    if !self.scans.is_empty() {
+                        let save_lbl = if kept == 1 {
+                            t.save_one.to_string()
+                        } else {
+                            fill(t.save_many, &[("n", &kept)])
+                        };
+                        if ui
+                            .add_enabled(!busy && kept > 0, |ui: &mut egui::Ui| {
+                                toggle_pill(ui, p, &save_lbl, false, 22.0)
+                            })
+                            .clicked()
+                        {
+                            self.save_scans();
+                        }
+                    } else if !self.discarded.is_empty()
+                        && toggle_pill(ui, p, &format!("← {}", t.loaded_last), false, 22.0)
+                            .clicked()
+                    {
+                        self.undo_discard();
+                    }
+                    if ui
+                        .add_enabled(!busy, |ui: &mut egui::Ui| {
+                            toggle_pill(ui, p, t.copy_scan, false, 22.0)
+                        })
+                        .clicked()
+                    {
+                        self.copy();
+                    }
+                    if toggle_pill(ui, p, &format!("?  {}", ex.k_doctor), false, 22.0).clicked() {
+                        self.open_doctor();
+                    }
+                }
+                Tab::Settings => {
+                    if toggle_pill(ui, p, t.tab_print, false, 22.0).clicked() {
+                        self.switch_tab(Tab::Print);
+                    }
+                    if toggle_pill(ui, p, t.tab_scan, false, 22.0).clicked() {
+                        self.switch_tab(Tab::Scan);
+                    }
+                    if toggle_pill(ui, p, &format!("?  {}", ex.k_doctor), false, 22.0).clicked() {
+                        self.open_doctor();
+                    }
+                }
             }
+
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(
@@ -2643,6 +3183,8 @@ impl GuiApp {
     ) {
         let active = self.focused_row == row;
         let hop = self.is_hopping(row);
+        let row_w = ui.max_rect().width();
+        let rem_w = (row_w - 122.0).max(150.0);
         let resp = Frame::new()
             .fill(if active {
                 p.accent_soft
@@ -2650,22 +3192,18 @@ impl GuiApp {
                 Color32::TRANSPARENT
             })
             .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(6, 2))
+            .inner_margin(Margin::symmetric(6, 1))
             .show(ui, |ui| {
+                ui.set_max_width((row_w - 12.0).max(200.0));
                 ui.horizontal(|ui| {
                     ui.set_min_height(24.0);
-                    let (mark_rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 22.0), Sense::hover());
+                    let (mark_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 22.0), Sense::hover());
                     if active {
-                        ui.painter().text(
-                            mark_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "▶",
-                            egui::FontId::proportional(10.5),
-                            p.accent,
-                        );
+                        let bar = Rect::from_center_size(mark_rect.center(), Vec2::new(3.5, 16.0));
+                        ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
                     }
                     let lbl_color = if active { p.text } else { p.muted };
-                    let (lbl_rect, _) = ui.allocate_exact_size(Vec2::new(110.0, 22.0), Sense::hover());
+                    let (lbl_rect, _) = ui.allocate_exact_size(Vec2::new(100.0, 22.0), Sense::hover());
                     let clipped = ui.painter().with_clip_rect(lbl_rect);
                     clipped.text(
                         Pos2::new(lbl_rect.left(), lbl_rect.center().y),
@@ -2674,7 +3212,17 @@ impl GuiApp {
                         egui::FontId::proportional(13.0),
                         lbl_color,
                     );
-                    body(self, ui, hop);
+                    let body_origin = Pos2::new(ui.cursor().min.x, lbl_rect.top());
+                    let body_rect = Rect::from_min_size(body_origin, Vec2::new(rem_w, 120.0));
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(body_rect)
+                            .layout(Layout::left_to_right(Align::Min).with_main_wrap(true)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            body(self, ui, hop);
+                        },
+                    );
                 });
             })
             .response;
@@ -2689,7 +3237,7 @@ impl GuiApp {
         // 0: Printer
         self.form_row(ui, p, R_PRINTER, t.labels[R_PRINTER], |app, ui, hop| {
             let count = app.printers.len();
-            if stepper_arrow(ui, p, "‹", count > 1).clicked() {
+            if count > 1 && stepper_arrow(ui, p, "‹", true).clicked() {
                 app.printer = (app.printer + count - 1) % count;
                 app.hop(R_PRINTER);
             }
@@ -2698,10 +3246,12 @@ impl GuiApp {
                 .get(app.printer)
                 .cloned()
                 .unwrap_or_else(|| t.none.into());
-            let w = (ui.available_width() - 32.0).max(120.0);
+            let reserve = if count > 1 { 140.0 } else { 84.0 };
+            let w = (ui.available_width() - reserve).max(80.0);
             let mut changed = false;
             egui::ComboBox::from_id_salt("printer_combo")
                 .width(w)
+                .truncate()
                 .selected_text(RichText::new(current).color(if hop { p.yellow } else { p.text }))
                 .show_ui(ui, |ui| {
                     for (i, label) in app.labels.iter().enumerate() {
@@ -2713,21 +3263,35 @@ impl GuiApp {
             if changed {
                 app.hop(R_PRINTER);
             }
-            if stepper_arrow(ui, p, "›", count > 1).clicked() {
+            if count > 1 && stepper_arrow(ui, p, "›", true).clicked() {
                 app.printer = (app.printer + 1) % count;
                 app.hop(R_PRINTER);
             }
+            if ui
+                .add_enabled(app.busy.is_none(), |ui: &mut egui::Ui| {
+                    toggle_pill(ui, p, "+", false, 24.0).on_hover_text(t.btn_add)
+                })
+                .clicked()
+            {
+                app.open_add_printer();
+            }
+            if toggle_pill(ui, p, "↻", false, 24.0)
+                .on_hover_text(first_sentence(t.search_again))
+                .clicked()
+            {
+                app.refresh_devices();
+            }
         });
 
-        // 1: File (+ multi-file picker + recent dropdown)
+        // 1: File (+ multi-file picker + append + clear)
         self.form_row(ui, p, R_FILE, t.labels[R_FILE], |app, ui, _| {
-            let has_recent = !app.recent.is_empty();
-            let extra_w = if has_recent { 68.0 } else { 38.0 };
-            let edit_w = (ui.available_width() - extra_w).max(120.0);
-            let resp = ui.add_sized(
-                [edit_w, 24.0],
+            let has_file = !app.file.trim().is_empty();
+            let extra_w = if has_file { 104.0 } else { 70.0 };
+            let edit_w = (ui.available_width() - extra_w).max(90.0);
+            let resp = ui.add(
                 egui::TextEdit::singleline(&mut app.file)
-                    .hint_text(RichText::new(t.feed_me).color(p.muted))
+                    .desired_width(edit_w)
+                    .hint_text(RichText::new(first_sentence(t.feed_me)).color(p.muted))
                     .font(egui::TextStyle::Monospace),
             );
             app.text_focused |= resp.has_focus();
@@ -2735,7 +3299,10 @@ impl GuiApp {
                 app.view_file = 0;
                 app.view_page = 0;
             }
-            if subtle_btn(ui, p, "…").on_hover_text(t.k_select).clicked() {
+            if toggle_pill(ui, p, "…", false, 24.0)
+                .on_hover_text(t.k_select)
+                .clicked()
+            {
                 let picked = pick_files();
                 if !picked.is_empty() {
                     app.file = picked.join("; ");
@@ -2744,30 +3311,113 @@ impl GuiApp {
                     app.hop(R_FILE);
                 }
             }
-            if has_recent {
-                let mb = ui.menu_button("   ", |ui| {
-                    for recent_path in app.recent.clone() {
-                        if ui.button(name(&recent_path)).clicked() {
-                            app.file = recent_path;
-                            app.view_file = 0;
-                            app.view_page = 0;
-                            app.hop(R_FILE);
-                            ui.close_menu();
+            if toggle_pill(ui, p, "+", false, 24.0)
+                .on_hover_text(t.k_select)
+                .clicked()
+            {
+                let picked = pick_files();
+                if !picked.is_empty() {
+                    let mut list = split_files(&app.file);
+                    let first_new = list.len();
+                    for f in picked {
+                        if !list.contains(&f) {
+                            list.push(f);
                         }
                     }
-                });
-                let c = mb.response.rect.center();
-                ui.painter().add(egui::Shape::convex_polygon(
-                    vec![
-                        Pos2::new(c.x - 4.0, c.y - 2.0),
-                        Pos2::new(c.x + 4.0, c.y - 2.0),
-                        Pos2::new(c.x, c.y + 3.0),
-                    ],
-                    p.accent,
-                    Stroke::NONE,
-                ));
+                    app.file = list.join("; ");
+                    app.view_file = first_new.min(list.len().saturating_sub(1));
+                    app.view_page = 0;
+                    app.hop(R_FILE);
+                }
+            }
+            if has_file && toggle_pill(ui, p, "×", false, 24.0).clicked() {
+                app.file.clear();
+                app.view_file = 0;
+                app.view_page = 0;
+                app.view = None;
+                app.last_preview = None;
+                app.hop(R_FILE);
             }
         });
+
+        let files = split_files(&self.file);
+        let recents: Vec<String> = self
+            .recent
+            .iter()
+            .filter(|r| files.len() != 1 || files[0] != **r)
+            .take(3)
+            .cloned()
+            .collect();
+        if !files.is_empty() || !recents.is_empty() {
+            let cur_file = self.view_file.min(files.len().saturating_sub(1));
+            let mut select_idx = None;
+            let mut remove_idx = None;
+            let mut chosen_recent = None;
+            let pill_w = (ui.available_width() - 126.0).max(150.0);
+            ui.horizontal(|ui| {
+                ui.add_space(116.0);
+                let pill_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(pill_w, 80.0));
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(pill_rect)
+                        .layout(Layout::left_to_right(Align::Min).with_main_wrap(true)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                        for (i, f) in files.iter().enumerate() {
+                            if toggle_pill(
+                                ui,
+                                p,
+                                &format!("{}. {}", i + 1, name(f)),
+                                i == cur_file,
+                                21.0,
+                            )
+                            .on_hover_text(f)
+                            .clicked()
+                            {
+                                select_idx = Some(i);
+                            }
+                            if toggle_pill(ui, p, "×", false, 21.0).clicked() {
+                                remove_idx = Some(i);
+                            }
+                        }
+                        for r in &recents {
+                            if toggle_pill(ui, p, &format!("↺ {}", name(r)), false, 21.0)
+                                .on_hover_text(r)
+                                .clicked()
+                            {
+                                chosen_recent = Some(r.clone());
+                            }
+                        }
+                    },
+                );
+            });
+            if let Some(i) = select_idx {
+                self.view_file = i;
+                self.view_page = 0;
+                self.hop(R_FILE);
+            }
+            if let Some(i) = remove_idx {
+                let mut next = files.clone();
+                next.remove(i);
+                self.file = next.join("; ");
+                if next.is_empty() {
+                    self.view_file = 0;
+                    self.view_page = 0;
+                    self.view = None;
+                    self.last_preview = None;
+                } else {
+                    self.view_file = self.view_file.min(next.len() - 1);
+                    self.view_page = 0;
+                }
+                self.hop(R_FILE);
+            }
+            if let Some(r) = chosen_recent {
+                self.file = r;
+                self.view_file = 0;
+                self.view_page = 0;
+                self.hop(R_FILE);
+            }
+        }
 
         // 2: Color
         self.form_row(ui, p, R_COLOR, t.labels[R_COLOR], |app, ui, hop| {
@@ -2808,61 +3458,52 @@ impl GuiApp {
             }
         });
 
-        // 5: Pages + visual page picker button
+        // 5: Pages + All button + visual page picker button
         self.form_row(ui, p, R_PAGES, t.labels[R_PAGES], |app, ui, _| {
-            let edit_w = (ui.available_width() - 109.0).max(90.0);
-            let resp = ui.add_sized(
-                [edit_w, 24.0],
-                egui::TextEdit::singleline(&mut app.pages)
-                    .hint_text(RichText::new(t.all).color(p.muted))
-                    .font(egui::TextStyle::Monospace),
-            );
-            app.text_focused |= resp.has_focus();
-            if resp.changed() {
-                app.view_page = 0;
-            }
-            if subtle_btn(ui, p, t.k_pick_pages).clicked() {
-                app.open_pages();
-            }
+            let max_w = ui.available_width();
+            ui.horizontal(|ui| {
+                let all_on =
+                    app.pages.trim().is_empty() || app.pages.trim().eq_ignore_ascii_case("all");
+                if toggle_pill(ui, p, t.all, all_on, 24.0).clicked() {
+                    app.pages.clear();
+                    app.view_page = 0;
+                    app.hop(R_PAGES);
+                }
+                let edit_w = (max_w - 190.0).max(60.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut app.pages)
+                        .desired_width(edit_w)
+                        .hint_text(RichText::new(t.all).color(p.muted))
+                        .font(egui::TextStyle::Monospace),
+                );
+                app.text_focused |= resp.has_focus();
+                if resp.changed() {
+                    app.view_page = 0;
+                }
+                if subtle_btn(ui, p, t.k_pick_pages).clicked() {
+                    app.open_pages();
+                }
+            });
         });
 
-        // 6: Paper
+        // 6: Paper (1-click segmented buttons)
         self.form_row(ui, p, R_PAPER, t.labels[R_PAPER], |app, ui, hop| {
-            if stepper_arrow(ui, p, "‹", true).clicked() {
-                app.paper = (app.paper + PAPERS.len() - 1) % PAPERS.len();
-                app.hop(R_PAPER);
-            }
-            let mut changed = false;
-            egui::ComboBox::from_id_salt("paper_combo")
-                .width(110.0)
-                .selected_text(
-                    RichText::new(PAPERS[app.paper]).color(if hop { p.yellow } else { p.text }),
-                )
-                .show_ui(ui, |ui| {
-                    for (i, paper) in PAPERS.iter().enumerate() {
-                        if ui.selectable_value(&mut app.paper, i, *paper).changed() {
-                            changed = true;
-                        }
-                    }
-                });
-            if changed {
-                app.hop(R_PAPER);
-            }
-            if stepper_arrow(ui, p, "›", true).clicked() {
-                app.paper = (app.paper + 1) % PAPERS.len();
+            let mut idx = app.paper;
+            if segmented(ui, p, &mut idx, &PAPERS, hop) {
+                app.paper = idx;
                 app.hop(R_PAPER);
             }
         });
 
-        // 7: Copies
-        self.form_row(ui, p, R_COPIES, t.labels[R_COPIES], |app, ui, hop| {
+        // 7: Copies (+ 1-click preset pills)
+        self.form_row(ui, p, R_COPIES, t.labels[R_COPIES], |app, ui, _| {
             if stepper_arrow(ui, p, "−", app.copies > 1).clicked() {
                 app.copies = app.copies.saturating_sub(1).max(1);
                 app.hop(R_COPIES);
             }
             let prev = app.copies;
             ui.add_sized(
-                [46.0, 24.0],
+                [44.0, 24.0],
                 egui::DragValue::new(&mut app.copies)
                     .range(1..=999)
                     .speed(0.1),
@@ -2874,8 +3515,11 @@ impl GuiApp {
                 app.copies = (app.copies + 1).min(999);
                 app.hop(R_COPIES);
             }
-            if hop {
-                ui.label(RichText::new(format!("×{}", app.copies)).color(p.yellow).size(12.0));
+            for n in [1_u32, 2, 3, 5, 10] {
+                if toggle_pill(ui, p, &n.to_string(), app.copies == n, 24.0).clicked() {
+                    app.copies = n;
+                    app.hop(R_COPIES);
+                }
             }
         });
 
@@ -2889,31 +3533,24 @@ impl GuiApp {
             }
         });
 
-        // 9: Scale
-        self.form_row(ui, p, R_SCALE, t.labels[R_SCALE], |app, ui, hop| {
+        // 9: Scale (+ 1-click preset pills)
+        self.form_row(ui, p, R_SCALE, t.labels[R_SCALE], |app, ui, _| {
             if stepper_arrow(ui, p, "‹", true).clicked() {
                 app.scale = (app.scale + SCALES.len() - 1) % SCALES.len();
                 app.hop(R_SCALE);
             }
-            let mut changed = false;
-            egui::ComboBox::from_id_salt("scale_combo")
-                .width(88.0)
-                .selected_text(
-                    RichText::new(format!("{}%", SCALES[app.scale]))
-                        .color(if hop { p.yellow } else { p.text }),
-                )
-                .show_ui(ui, |ui| {
-                    for (i, s) in SCALES.iter().enumerate() {
-                        if ui
-                            .selectable_value(&mut app.scale, i, format!("{s}%"))
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    }
-                });
-            if changed {
-                app.hop(R_SCALE);
+            let presets = [50_u32, 75, 100, 125, 150];
+            let cur_pct = SCALES[app.scale];
+            for pct in presets {
+                if let Some(idx) = SCALES.iter().position(|&v| v == pct)
+                    && toggle_pill(ui, p, &format!("{pct}%"), app.scale == idx, 24.0).clicked()
+                {
+                    app.scale = idx;
+                    app.hop(R_SCALE);
+                }
+            }
+            if !presets.contains(&cur_pct) {
+                let _ = toggle_pill(ui, p, &format!("{cur_pct}%"), true, 24.0);
             }
             if stepper_arrow(ui, p, "›", true).clicked() {
                 app.scale = (app.scale + 1) % SCALES.len();
@@ -2929,10 +3566,13 @@ impl GuiApp {
                 app.hop(R_QUALITY);
             }
         });
+    }
 
-        ui.add_space(10.0);
+    fn draw_print_actions(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let t = t();
+        ui.add_space(4.0);
         ui.separator();
-        ui.add_space(8.0);
+        ui.add_space(4.0);
 
         // Action row: Print (primary), Add printer, Print queue
         ui.horizontal(|ui| {
@@ -2980,10 +3620,11 @@ impl GuiApp {
                 .and_then(|l| l.get(app.scanner))
                 .map_or(t.none, |(_, d)| d.as_str())
                 .to_string();
-            let w = (ui.available_width() - 68.0).max(110.0);
+            let w = (ui.available_width() - 102.0).max(90.0);
             let mut changed = false;
             egui::ComboBox::from_id_salt("scanner_combo")
                 .width(w)
+                .truncate()
                 .selected_text(RichText::new(current).color(if hop { p.yellow } else { p.text }))
                 .show_ui(ui, |ui| {
                     if let Some(list) = &app.scanners {
@@ -3047,13 +3688,13 @@ impl GuiApp {
 
         // 5: Save as
         self.form_row(ui, p, S_SAVE_AS, t.scan_labels[5], |app, ui, _| {
-            let w = (ui.available_width() - 36.0).max(110.0);
+            let w = (ui.available_width() - 68.0).max(96.0);
             let resp = ui.add_sized(
                 [w, 24.0],
                 egui::TextEdit::singleline(&mut app.save_as).font(egui::TextStyle::Monospace),
             );
             app.text_focused |= resp.has_focus();
-            if subtle_btn(ui, p, "…").clicked()
+            if toggle_pill(ui, p, "…", false, 24.0).clicked()
                 && let Some(folder) = rfd::FileDialog::new().pick_folder()
             {
                 let stem = name(&app.save_as).to_string();
@@ -3065,11 +3706,18 @@ impl GuiApp {
                 app.save_as = folder.join(stem).to_string_lossy().into_owned();
                 app.hop(S_SAVE_AS);
             }
+            if toggle_pill(ui, p, "↻", false, 24.0).clicked() {
+                app.save_as = default_scan_name(&app.scan_folder);
+                app.hop(S_SAVE_AS);
+            }
         });
+    }
 
-        ui.add_space(10.0);
+    fn draw_scan_actions(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let t = t();
+        ui.add_space(4.0);
         ui.separator();
-        ui.add_space(8.0);
+        ui.add_space(4.0);
 
         let busy = self.busy.is_some();
         let kept = self.scans.iter().filter(|p| p.keep).count();
@@ -3131,9 +3779,8 @@ impl GuiApp {
     fn draw_settings_form(&mut self, ui: &mut egui::Ui, p: Palette) {
         let t = t();
 
-        // 0: Language
-        self.form_row(ui, p, C_LANG, t.settings_labels[0], |app, ui, hop| {
-            let total = i18n::ALL.len() + 1;
+        // 0: Language (clickable button grid for System + all 10 languages)
+        self.form_row(ui, p, C_LANG, t.settings_labels[0], |app, ui, _| {
             let cur = if app.lang.is_empty() {
                 0
             } else {
@@ -3141,27 +3788,14 @@ impl GuiApp {
             };
             let sys_name = i18n::NAMES[i18n::find(&system_language()).unwrap_or(0)];
             let sys_label = fill(t.system, &[("lang", &sys_name)]);
-            let cur_label = if cur == 0 {
-                sys_label.clone()
-            } else {
-                i18n::NAMES[cur - 1].to_string()
-            };
             let mut next_idx = cur;
-            if stepper_arrow(ui, p, "‹", true).clicked() {
-                next_idx = (cur + total - 1) % total;
+            if toggle_pill(ui, p, &sys_label, cur == 0, 23.0).clicked() {
+                next_idx = 0;
             }
-            let w = (ui.available_width() - 36.0).max(140.0);
-            egui::ComboBox::from_id_salt("lang_combo")
-                .width(w)
-                .selected_text(RichText::new(cur_label).color(if hop { p.yellow } else { p.text }))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut next_idx, 0, &sys_label);
-                    for (i, name) in i18n::NAMES.iter().enumerate() {
-                        ui.selectable_value(&mut next_idx, i + 1, *name);
-                    }
-                });
-            if stepper_arrow(ui, p, "›", true).clicked() {
-                next_idx = (cur + 1) % total;
+            for (i, &lang_name) in i18n::NAMES.iter().enumerate() {
+                if toggle_pill(ui, p, lang_name, cur == i + 1, 23.0).clicked() {
+                    next_idx = i + 1;
+                }
             }
             if next_idx != cur {
                 app.lang = if next_idx == 0 {
@@ -3190,29 +3824,37 @@ impl GuiApp {
             }
         });
 
-        // 2: Volume
-        self.form_row(ui, p, C_VOLUME, t.settings_labels[2], |app, ui, hop| {
+        // 2: Volume (speaker mute toggle + preset pills + slider + test chime button)
+        self.form_row(ui, p, C_VOLUME, t.settings_labels[2], |app, ui, _| {
             let mut vol = sound::volume();
             let prev = vol;
             if speaker_btn(ui, p, vol == 0).clicked() {
                 vol = if vol == 0 { sound::DEFAULT_VOLUME } else { 0 };
             }
+            for preset in [0_u8, 25, 50, 75, 100] {
+                let lbl = if preset == 0 {
+                    t.muted.to_string()
+                } else {
+                    format!("{preset}%")
+                };
+                if toggle_pill(ui, p, &lbl, vol == preset, 24.0).clicked() {
+                    vol = preset;
+                }
+            }
+            ui.spacing_mut().slider_width = 70.0;
             ui.add(
                 egui::Slider::new(&mut vol, 0..=100)
-                    .step_by(10.0)
+                    .step_by(5.0)
                     .show_value(false),
             );
-            let txt = if vol == 0 {
-                t.muted.to_string()
-            } else {
-                format!("{vol}%")
-            };
-            ui.label(
-                RichText::new(txt)
-                    .color(if hop { p.yellow } else { p.muted })
-                    .monospace()
-                    .size(12.0),
-            );
+            if toggle_pill(ui, p, "♪", false, 24.0).clicked() {
+                if vol == 0 {
+                    vol = sound::DEFAULT_VOLUME;
+                    sound::set_volume(vol);
+                }
+                sound::play(Sound::Done);
+                app.hop(C_VOLUME);
+            }
             if vol != prev {
                 sound::set_volume(vol);
                 app.save_settings();
@@ -3230,9 +3872,11 @@ impl GuiApp {
             }
         });
 
-        // 5: Scan folder
+        // 5: Scan folder (+ browse + reset to default button)
         self.form_row(ui, p, C_FOLDER, t.settings_labels[5], |app, ui, _| {
-            let w = (ui.available_width() - 36.0).max(120.0);
+            let has_custom = !app.scan_folder.trim().is_empty();
+            let extra = if has_custom { 68.0 } else { 36.0 };
+            let w = (ui.available_width() - extra).max(100.0);
             let resp = ui.add_sized(
                 [w, 24.0],
                 egui::TextEdit::singleline(&mut app.scan_folder)
@@ -3244,11 +3888,17 @@ impl GuiApp {
                 app.save_as = default_scan_name(&app.scan_folder);
                 app.save_settings();
             }
-            if subtle_btn(ui, p, "…").clicked()
+            if toggle_pill(ui, p, "…", false, 24.0).clicked()
                 && let Some(folder) = rfd::FileDialog::new().pick_folder()
             {
                 app.scan_folder = folder.to_string_lossy().into_owned();
                 app.save_as = default_scan_name(&app.scan_folder);
+                app.save_settings();
+                app.hop(C_FOLDER);
+            }
+            if has_custom && toggle_pill(ui, p, "↺", false, 24.0).clicked() {
+                app.scan_folder.clear();
+                app.save_as = default_scan_name("");
                 app.save_settings();
                 app.hop(C_FOLDER);
             }
@@ -3267,7 +3917,7 @@ impl GuiApp {
             .map_or(InkSource::Unknown, |s| s.ink_source);
         let tick = self.started.elapsed().as_millis();
 
-        let (text, work, progress_bar) = match &self.busy {
+        let (raw_text, work, progress_bar) = match &self.busy {
             Some((msg, _)) => (
                 format!("{msg}…"),
                 if self.scanning {
@@ -3278,12 +3928,6 @@ impl GuiApp {
                 None,
             ),
             None if self.editing.is_some() => (format!("{}…", t().editing_page), Work::Busy, None),
-            None if self.viewing.is_some()
-                && self.tab == Tab::Print
-                && self.status.is_empty() =>
-            {
-                (format!("{}…", t().drawing_preview), Work::Busy, None)
-            }
             None if !self.printing.is_empty()
                 && !matches!(self.modal, Modal::Flip { job: None, .. }) =>
             {
@@ -3310,6 +3954,23 @@ impl GuiApp {
                     Some((head, done as f32 / total as f32)),
                 )
             }
+            None if self.loading.is_some()
+                && self.printers.is_empty()
+                && self.tab == Tab::Print
+                && self.status.is_empty() =>
+            {
+                (
+                    format!("{}…", first_sentence(t().search_again)),
+                    Work::Busy,
+                    None,
+                )
+            }
+            None if self.viewing.is_some()
+                && self.tab == Tab::Print
+                && self.status.is_empty() =>
+            {
+                (format!("{}…", t().drawing_preview), Work::Busy, None)
+            }
             None if matches!(self.modal, Modal::Flip { job: Some(_), .. }) => {
                 (self.status.clone(), Work::None, None)
             }
@@ -3321,6 +3982,7 @@ impl GuiApp {
             }
             None => (self.status.clone(), Work::None, None),
         };
+        let text = gui_clean(&raw_text);
 
         let is_error = text.starts_with(t().error);
         let is_worried = !is_error && self.complaint().is_some_and(|c| c == text);
@@ -3332,7 +3994,7 @@ impl GuiApp {
             p.accent
         };
 
-        let avail_w = ui.available_width();
+        let avail_w = ui.max_rect().width();
         let mascot_w = if self.mascot { 106.0 } else { 0.0 };
         let tanks_w = if !inks.is_empty() && avail_w >= mascot_w + 170.0 + inks.len() as f32 * 22.0
         {
@@ -3343,14 +4005,25 @@ impl GuiApp {
         let gaps = (if mascot_w > 0.0 { 10.0 } else { 0.0 })
             + (if tanks_w > 0.0 { 10.0 } else { 0.0 });
         let bubble_w = (avail_w - mascot_w - tanks_w - gaps).max(140.0);
-        let stage_h = ui.available_height().max(96.0);
+        let stage_h = ui.available_height().clamp(84.0, 108.0);
+
+        let mut act_add_printer = false;
+        let mut act_refresh = false;
+        let mut act_pick_file = false;
+        let mut act_open_queue = false;
+        let mut act_open_doctor = false;
+        let mut act_clear_status = false;
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
 
             if self.mascot {
                 let (rows, pad) = pet::printer_grid(self.act, work, self.mood(), tick);
-                draw_pixel_grid(ui, &rows, pad, 4.6, Vec2::new(106.0, stage_h.min(100.0)));
+                if draw_pixel_grid(ui, &rows, pad, 4.6, Vec2::new(106.0, stage_h.min(100.0)))
+                    .clicked()
+                {
+                    self.hop(self.focused_row);
+                }
             }
 
             // Speech bubble with vector left tail pointing at the mascot
@@ -3408,6 +4081,73 @@ impl GuiApp {
                                 };
                                 ui.label(RichText::new(&text).color(text_color).size(13.0));
                             }
+
+                            let show_no_printer = self.tab == Tab::Print
+                                && self.printers.is_empty()
+                                && self.loading.is_none()
+                                && self.busy.is_none();
+                            let show_pick_file = self.tab == Tab::Print
+                                && !self.printers.is_empty()
+                                && self.file.trim().is_empty()
+                                && self.busy.is_none();
+                            let show_queue = !self.printing.is_empty();
+                            let show_doctor = is_error || is_worried;
+                            let show_clear = !self.status.is_empty();
+
+                            if show_no_printer
+                                || show_pick_file
+                                || show_queue
+                                || show_doctor
+                                || show_clear
+                            {
+                                ui.add_space(5.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                    if show_no_printer {
+                                        if toggle_pill(
+                                            ui,
+                                            p,
+                                            &format!("+  {}", t().btn_add),
+                                            false,
+                                            21.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            act_add_printer = true;
+                                        }
+                                        if toggle_pill(ui, p, "↻", false, 21.0).clicked() {
+                                            act_refresh = true;
+                                        }
+                                    }
+                                    if show_pick_file
+                                        && toggle_pill(ui, p, t().k_select, false, 21.0).clicked()
+                                    {
+                                        act_pick_file = true;
+                                    }
+                                    if show_queue
+                                        && toggle_pill(ui, p, t().btn_queue, false, 21.0).clicked()
+                                    {
+                                        act_open_queue = true;
+                                    }
+                                    if show_doctor
+                                        && toggle_pill(
+                                            ui,
+                                            p,
+                                            &format!("?  {}", extra().k_doctor),
+                                            false,
+                                            21.0,
+                                        )
+                                        .clicked()
+                                    {
+                                        act_open_doctor = true;
+                                    }
+                                    if show_clear
+                                        && toggle_pill(ui, p, "×", false, 21.0).clicked()
+                                    {
+                                        act_clear_status = true;
+                                    }
+                                });
+                            }
                         })
                         .response;
 
@@ -3436,31 +4176,84 @@ impl GuiApp {
                 draw_ink_tanks(ui, p, inks, ink_source);
             }
         });
+
+        if act_clear_status {
+            self.status.clear();
+        }
+        if act_add_printer {
+            self.open_add_printer();
+        }
+        if act_refresh {
+            self.refresh_devices();
+        }
+        if act_pick_file {
+            let picked = pick_files();
+            if !picked.is_empty() {
+                self.file = picked.join("; ");
+                self.view_file = 0;
+                self.view_page = 0;
+                self.hop(R_FILE);
+            }
+        }
+        if act_open_queue {
+            self.open_queue();
+        }
+        if act_open_doctor {
+            self.open_doctor();
+        }
     }
 
     fn draw_print_preview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: Palette) {
         let files = split_files(&self.file);
         let multi = files.len() > 1;
-        let header_title = match &self.view {
-            Some((k, Ok(v))) if multi => format!("{}: {} · {}", t().preview, name(&k.file), v.title),
-            Some((_, Ok(v))) => format!("{}: {}", t().preview, v.title),
-            _ => t().preview.into(),
-        };
-        let (page_idx, page_count) = match &self.view {
-            Some((_, Ok(v))) => (v.idx, v.count),
-            _ => (0, 0),
+        let cur_file_idx = self.view_file.min(files.len().saturating_sub(1));
+        let cur_file_path = files.get(cur_file_idx).cloned().unwrap_or_default();
+
+        // Use current view if ready, or fall back to last good preview for the same file
+        // while a re-render or transient print-time retry is in flight.
+        let use_fallback = !matches!(self.view, Some((_, Ok(_))))
+            && (self.viewing.is_some() || self.view_retry_after.is_some())
+            && self
+                .last_preview
+                .as_ref()
+                .is_some_and(|(f, _)| *f == cur_file_path);
+
+        let active_meta = if let Some((k, Ok(v))) = &self.view {
+            Some((k.file.clone(), v.title.clone(), v.idx, v.count, v.page_num, v.total_pages))
+        } else if use_fallback && let Some((f, v)) = &self.last_preview {
+            Some((f.clone(), v.title.clone(), v.idx, v.count, v.page_num, v.total_pages))
+        } else {
+            None
         };
 
-        // Preview header bar
+        let header_title = match &active_meta {
+            Some((f, ..)) => format!("{}: {}", t().preview, name(f)),
+            None => t().preview.into(),
+        };
+        let (page_idx, page_count, page_num, total_pages) =
+            active_meta.map_or((0, 0, 0, 0), |(_, _, idx, count, pnum, tot)| {
+                (idx, count, pnum, tot)
+            });
+
+        // Preview header bar: title + first/prev/next/last page controls
         ui.horizontal(|ui| {
             ui.label(RichText::new(header_title).color(p.accent).strong().size(13.5));
-            if self.viewing.is_some() {
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("({}…)", t().rendering)).color(p.muted).size(11.5));
+            if self.viewing.is_some() && page_count == 0 {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("({}…)", t().rendering))
+                        .color(p.muted)
+                        .size(11.5),
+                );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if page_count > 1 || multi {
+                    if stepper_arrow(ui, p, "›|", page_count > 1 && page_idx + 1 < page_count)
+                        .clicked()
+                    {
+                        self.view_page = page_count.saturating_sub(1);
+                    }
                     if stepper_arrow(ui, p, "›", true).clicked() {
                         self.step_preview(true);
                     }
@@ -3475,81 +4268,279 @@ impl GuiApp {
                     if stepper_arrow(ui, p, "‹", true).clicked() {
                         self.step_preview(false);
                     }
-                }
-                if multi {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!("{}/{}", self.view_file + 1, files.len()))
-                            .color(p.accent)
-                            .monospace()
-                            .size(11.5),
-                    );
+                    if stepper_arrow(ui, p, "|‹", page_count > 1 && page_idx > 0).clicked() {
+                        self.view_page = 0;
+                    }
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(5.0);
 
-        let well_size = ui.available_size();
+        // Multi-file tab bar + inline scale steppers above the preview well when files are loaded
+        if !files.is_empty() {
+            let mut pick_file_tab = None;
+            let mut append_files = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (i, f) in files.iter().enumerate() {
+                    if toggle_pill(
+                        ui,
+                        p,
+                        &format!("{}. {}", i + 1, name(f)),
+                        i == cur_file_idx,
+                        22.0,
+                    )
+                    .on_hover_text(f)
+                    .clicked()
+                    {
+                        pick_file_tab = Some(i);
+                    }
+                }
+                if toggle_pill(ui, p, "+", false, 22.0)
+                    .on_hover_text(t().k_select)
+                    .clicked()
+                {
+                    append_files = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if stepper_arrow(ui, p, "+", self.scale + 1 < SCALES.len()).clicked() {
+                        self.scale += 1;
+                        self.hop(R_SCALE);
+                    }
+                    let scale_lbl = format!("{}%", SCALES[self.scale]);
+                    if toggle_pill(ui, p, &scale_lbl, self.scale != 2, 22.0).clicked() {
+                        self.scale = 2;
+                        self.hop(R_SCALE);
+                    }
+                    if stepper_arrow(ui, p, "−", self.scale > 0).clicked() {
+                        self.scale -= 1;
+                        self.hop(R_SCALE);
+                    }
+                });
+            });
+            if let Some(i) = pick_file_tab {
+                self.view_file = i;
+                self.view_page = 0;
+            }
+            if append_files {
+                let picked = pick_files();
+                if !picked.is_empty() {
+                    let mut list = files.clone();
+                    let first_new = list.len();
+                    for f in picked {
+                        if !list.contains(&f) {
+                            list.push(f);
+                        }
+                    }
+                    self.file = list.join("; ");
+                    self.view_file = first_new.min(list.len().saturating_sub(1));
+                    self.view_page = 0;
+                    self.hop(R_FILE);
+                }
+            }
+            ui.add_space(5.0);
+        }
+
+        let footer_strip_h = if page_count > 1 || total_pages > 1 {
+            34.0
+        } else {
+            0.0
+        };
+        let well_w = ui.available_width();
+        let well_h = (ui.available_height() - footer_strip_h).max(150.0);
+
+        let mut step_dir: Option<bool> = None;
+        let mut retry_preview = false;
+
         Frame::new()
             .fill(p.panel_alt)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
-                let inner = (well_size - Vec2::new(26.0, 26.0)).max(Vec2::splat(120.0));
+                let inner = (Vec2::new(well_w, well_h) - Vec2::new(26.0, 26.0))
+                    .max(Vec2::splat(120.0));
                 ui.set_min_size(inner);
                 ui.set_max_size(inner);
                 if self.file.trim().is_empty() {
+                    let mut chosen_recent: Option<String> = None;
+                    let mut open_picker = false;
                     let resp = ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
-                            ui.add_space((ui.available_height() * 0.30).max(20.0));
+                            ui.add_space((ui.available_height() * 0.24).max(16.0));
                             draw_empty_doc_art(ui, p, false);
                             ui.add_space(10.0);
-                            ui.label(RichText::new(t().feed_me).color(p.text).strong().size(15.0));
-                            ui.add_space(4.0);
                             ui.label(
-                                RichText::new(t().other_files)
-                                    .color(p.muted)
-                                    .size(12.5),
+                                RichText::new(first_sentence(t().feed_me))
+                                    .color(p.text)
+                                    .strong()
+                                    .size(15.0),
                             );
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(t().other_files).color(p.muted).size(12.5));
                             ui.add_space(12.0);
-                            if accent_outline_btn(ui, p, t().k_select, true).clicked() {
-                                let picked = pick_files();
-                                if !picked.is_empty() {
-                                    self.file = picked.join("; ");
-                                    self.view_file = 0;
-                                    self.view_page = 0;
-                                    self.hop(R_FILE);
-                                }
+                            if primary_btn(ui, p, t().k_select, true).clicked() {
+                                open_picker = true;
+                            }
+                            if !self.recent.is_empty() {
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                    for r in self.recent.iter().take(4) {
+                                        if toggle_pill(
+                                            ui,
+                                            p,
+                                            &format!("↺ {}", name(r)),
+                                            false,
+                                            22.0,
+                                        )
+                                        .on_hover_text(r)
+                                        .clicked()
+                                        {
+                                            chosen_recent = Some(r.clone());
+                                        }
+                                    }
+                                });
                             }
                         });
                     });
                     if resp.response.hovered() {
                         self.focused_row = R_FILE;
                     }
+                    if let Some(r) = chosen_recent {
+                        self.file = r;
+                        self.view_file = 0;
+                        self.view_page = 0;
+                        self.hop(R_FILE);
+                    } else if open_picker || resp.response.clicked() {
+                        let picked = pick_files();
+                        if !picked.is_empty() {
+                            self.file = picked.join("; ");
+                            self.view_file = 0;
+                            self.view_page = 0;
+                            self.hop(R_FILE);
+                        }
+                    }
                     return;
                 }
-                match &mut self.view {
-                    Some((_, Ok(v))) => {
-                        let tex = v.texture.get_or_insert_with(|| {
-                            ctx.load_texture("print_preview", v.image.clone(), TextureOptions::LINEAR)
-                        });
-                        draw_fitted_page(ui, p, tex, false);
+
+                if let Some((_, Ok(v))) = &mut self.view {
+                    let tex = v.texture.get_or_insert_with(|| {
+                        ctx.load_texture(
+                            "print_preview",
+                            v.image.clone(),
+                            TextureOptions::LINEAR,
+                        )
+                    });
+                    let page_resp = draw_fitted_page(ui, p, tex, false);
+                    if (page_count > 1 || multi) && page_resp.clicked() {
+                        let go_fwd = page_resp
+                            .interact_pointer_pos()
+                            .is_none_or(|pos| pos.x >= page_resp.rect.center().x);
+                        step_dir = Some(go_fwd);
                     }
-                    Some((_, Err(e))) => {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space((ui.available_height() * 0.36).max(20.0));
-                            ui.label(RichText::new(e.as_str()).color(p.muted).size(13.0));
-                        });
+                    if (page_count > 1 || multi) && page_resp.hovered() {
+                        let sy = ui.input(|i| i.smooth_scroll_delta.y);
+                        if sy < -8.0 {
+                            step_dir = Some(true);
+                        } else if sy > 8.0 {
+                            step_dir = Some(false);
+                        }
                     }
-                    None => {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space((ui.available_height() * 0.36).max(20.0));
-                            ui.label(RichText::new(format!("{}…", t().rendering)).color(p.muted).size(13.0));
-                        });
+                } else if use_fallback && let Some((_, v)) = &mut self.last_preview {
+                    let tex = v.texture.get_or_insert_with(|| {
+                        ctx.load_texture(
+                            "print_preview_fallback",
+                            v.image.clone(),
+                            TextureOptions::LINEAR,
+                        )
+                    });
+                    let page_resp = draw_fitted_page(ui, p, tex, false);
+                    if (page_count > 1 || multi) && page_resp.clicked() {
+                        let go_fwd = page_resp
+                            .interact_pointer_pos()
+                            .is_none_or(|pos| pos.x >= page_resp.rect.center().x);
+                        step_dir = Some(go_fwd);
+                    }
+                } else if let Some((_, Err(e))) = &self.view {
+                    let err_msg = e.clone();
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.32).max(20.0));
+                        ui.label(RichText::new(&err_msg).color(p.muted).size(13.0));
+                        ui.add_space(10.0);
+                        if accent_outline_btn(ui, p, &format!("↻  {}", t().preview), true).clicked()
+                        {
+                            retry_preview = true;
+                        }
+                    });
+                } else {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.36).max(20.0));
+                        ui.label(
+                            RichText::new(format!("{}…", t().rendering))
+                                .color(p.muted)
+                                .size(13.0),
+                        );
+                    });
+                }
+            });
+
+        if let Some(fwd) = step_dir {
+            self.step_preview(fwd);
+        }
+        if retry_preview {
+            self.view = None;
+            self.view_retry_after = None;
+        }
+
+        // Bottom page jump pills + 1-click include/exclude current page button
+        if page_count > 1 || total_pages > 1 {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                if page_count > 1 {
+                    let max_pills = 20usize;
+                    let half = max_pills / 2;
+                    let start = page_idx.saturating_sub(half);
+                    let end = (start + max_pills).min(page_count);
+                    let start = end.saturating_sub(max_pills);
+                    for i in start..end {
+                        if toggle_pill(ui, p, &(i + 1).to_string(), i == page_idx, 22.0).clicked()
+                        {
+                            self.view_page = i;
+                        }
+                    }
+                }
+                if PER_SHEET[self.per_sheet] == 1 && total_pages > 1 && page_num >= 1 {
+                    let mut current_pages = parse_ranges(&self.pages, total_pages)
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| (1..=total_pages).collect());
+                    let is_in = current_pages.contains(&page_num);
+                    let mut checked = is_in;
+                    let page_lbl = fill(t().page_item, &[("n", &page_num)]);
+                    if ui.checkbox(&mut checked, page_lbl).changed() {
+                        if is_in && current_pages.len() > 1 {
+                            current_pages.retain(|&x| x != page_num);
+                        } else if !is_in {
+                            current_pages.push(page_num);
+                            current_pages.sort_unstable();
+                            current_pages.dedup();
+                        }
+                        self.pages = if current_pages.len() == total_pages as usize {
+                            String::new()
+                        } else {
+                            join(&current_pages)
+                        };
+                        self.hop(R_PAGES);
+                    }
+                    if toggle_pill(ui, p, t().k_pick_pages, false, 22.0).clicked() {
+                        self.open_pages();
                     }
                 }
             });
+        }
     }
 
     fn draw_scan_preview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: Palette) {
@@ -3600,6 +4591,9 @@ impl GuiApp {
         let well_h = (ui.available_height() - toolbar_h).max(160.0);
         let well_w = ui.available_width();
 
+        let mut scan_step: Option<bool> = None;
+        let mut trigger_scan = false;
+
         Frame::new()
             .fill(p.panel_alt)
             .stroke(Stroke::new(1.0_f32, p.border))
@@ -3616,16 +4610,34 @@ impl GuiApp {
                     let tex = page
                         .texture
                         .get_or_insert_with(|| ctx.load_texture(key, page.image.clone(), TextureOptions::LINEAR));
-                    draw_fitted_page(ui, p, tex, !page.keep);
+                    let page_resp = draw_fitted_page(ui, p, tex, !page.keep);
+                    if total > 1 && page_resp.clicked() {
+                        let fwd = page_resp
+                            .interact_pointer_pos()
+                            .is_none_or(|pos| pos.x >= page_resp.rect.center().x);
+                        scan_step = Some(fwd);
+                    }
+                    if total > 1 && page_resp.hovered() {
+                        let sy = ui.input(|i| i.smooth_scroll_delta.y);
+                        if sy < -8.0 {
+                            scan_step = Some(true);
+                        } else if sy > 8.0 {
+                            scan_step = Some(false);
+                        }
+                    }
                 } else {
                     ui.vertical_centered(|ui| {
-                        ui.add_space((ui.available_height() * 0.30).max(20.0));
+                        ui.add_space((ui.available_height() * 0.26).max(20.0));
                         draw_empty_doc_art(ui, p, true);
                         ui.add_space(10.0);
                         ui.label(RichText::new(t.pages_here).color(p.text).size(14.0));
+                        ui.add_space(12.0);
+                        if primary_btn(ui, p, t.btn_scan, self.busy.is_none()).clicked() {
+                            trigger_scan = true;
+                        }
                         if !self.discarded.is_empty() {
-                            ui.add_space(10.0);
-                            if accent_outline_btn(ui, p, &format!("← {} (u)", t.loaded_last), true)
+                            ui.add_space(8.0);
+                            if accent_outline_btn(ui, p, &format!("← {}", t.loaded_last), true)
                                 .clicked()
                             {
                                 self.undo_discard();
@@ -3634,6 +4646,17 @@ impl GuiApp {
                     });
                 }
             });
+
+        if let Some(fwd) = scan_step && total > 1 {
+            self.cur = if fwd {
+                (self.cur + 1) % total
+            } else {
+                (self.cur + total - 1) % total
+            };
+        }
+        if trigger_scan {
+            self.scan_page(false, None);
+        }
 
         if total > 0 {
             ui.add_space(8.0);
@@ -3699,12 +4722,12 @@ impl GuiApp {
                     self.scans[cur].keep = cur_keep;
                     self.hop(S_PAGE);
                 }
-                if stepper_arrow(ui, p, "←", cur > 0).on_hover_text(t.k_move).clicked() {
+                if stepper_arrow(ui, p, "‹", cur > 0).on_hover_text(t.k_move).clicked() {
                     self.scans.swap(cur, cur - 1);
                     self.cur -= 1;
                     self.hop(S_PAGE);
                 }
-                if stepper_arrow(ui, p, "→", cur + 1 < total)
+                if stepper_arrow(ui, p, "›", cur + 1 < total)
                     .on_hover_text(t.k_move)
                     .clicked()
                 {
@@ -3730,46 +4753,194 @@ impl GuiApp {
         }
     }
 
-    fn draw_config_panel(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let path = config_path()
-            .map(|cp| tilde(&cp.to_string_lossy()))
-            .unwrap_or_else(|| "%APPDATA%\\printertui\\config".into());
-        ui.label(
-            RichText::new(&path)
-                .color(p.accent)
-                .strong()
-                .monospace()
-                .size(13.0),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(fill(t().saved_to, &[("path", &path)]))
-                .color(p.muted)
-                .size(12.0),
-        );
-        ui.add_space(10.0);
+    fn draw_settings_defaults_panel(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let t = t();
+        let ex = extra();
+        let draw_row =
+            |ui: &mut egui::Ui, label: &str, body: &mut dyn FnMut(&mut egui::Ui) -> bool| -> bool {
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.set_min_height(26.0);
+                    let (lbl_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(108.0, 24.0), Sense::hover());
+                    ui.painter().with_clip_rect(lbl_rect).text(
+                        Pos2::new(lbl_rect.left(), lbl_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        egui::FontId::proportional(12.5),
+                        p.muted,
+                    );
+                    changed = body(ui);
+                });
+                changed
+            };
 
-        let text = if !self.config_cache.is_empty() {
-            self.config_cache.clone()
-        } else {
-            self.config_text()
-        };
-        Frame::new()
-            .fill(p.panel_alt)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::same(12))
+        egui::ScrollArea::vertical()
+            .id_salt("settings_defaults_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 2.0;
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (k, v) in parse_config(&text) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.label(RichText::new(k).color(p.accent).monospace().size(12.0));
-                            ui.label(RichText::new("=").color(p.muted).monospace().size(12.0));
-                            ui.label(RichText::new(v).color(p.text).monospace().size(12.0));
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                // Card 1: Print defaults
+                Frame::new()
+                    .fill(p.panel_alt)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.label(
+                            RichText::new(t.tab_print)
+                                .color(p.accent)
+                                .strong()
+                                .size(13.5),
+                        );
+                        ui.add_space(2.0);
+                        let mut changed = false;
+
+                        changed |= draw_row(ui, t.labels[R_PAPER], &mut |ui| {
+                            segmented(ui, p, &mut self.paper, &PAPERS, false)
                         });
+                        changed |= draw_row(ui, t.labels[R_COLOR], &mut |ui| {
+                            let mut idx = usize::from(self.color);
+                            let c = segmented(ui, p, &mut idx, &[t.grayscale, t.color], false);
+                            if c {
+                                self.color = idx == 1;
+                            }
+                            c
+                        });
+                        changed |= draw_row(ui, t.labels[R_SIDES], &mut |ui| {
+                            let mut idx = usize::from(self.duplex);
+                            let c = segmented(
+                                ui,
+                                p,
+                                &mut idx,
+                                &[t.single_sided, t.double_sided],
+                                false,
+                            );
+                            if c {
+                                self.duplex = idx == 1;
+                            }
+                            c
+                        });
+                        let order_lbl = if self.duplex {
+                            t.labels[R_ORDER]
+                        } else {
+                            t.order
+                        };
+                        changed |= draw_row(ui, order_lbl, &mut |ui| {
+                            let mut idx = usize::from(if self.duplex {
+                                self.reverse_back
+                            } else {
+                                self.reverse
+                            });
+                            let c = segmented(ui, p, &mut idx, &[t.normal, t.reversed], false);
+                            if c {
+                                if self.duplex {
+                                    self.reverse_back = idx == 1;
+                                } else {
+                                    self.reverse = idx == 1;
+                                }
+                            }
+                            c
+                        });
+                        changed |= draw_row(ui, t.labels[R_PER_SHEET], &mut |ui| {
+                            let c = segmented(
+                                ui,
+                                p,
+                                &mut self.per_sheet,
+                                &["1", "2", "4", "6", "9", "16"],
+                                false,
+                            );
+                            if c {
+                                self.view_page = 0;
+                            }
+                            c
+                        });
+                        changed |= draw_row(ui, t.labels[R_QUALITY], &mut |ui| {
+                            segmented(ui, p, &mut self.quality, &t.qualities, false)
+                        });
+
+                        if changed {
+                            self.save_settings();
+                            self.hop(self.focused_row);
+                        }
+                    });
+
+                // Card 2: Scan defaults
+                Frame::new()
+                    .fill(p.panel_alt)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.label(
+                            RichText::new(t.tab_scan)
+                                .color(p.accent)
+                                .strong()
+                                .size(13.5),
+                        );
+                        ui.add_space(2.0);
+                        let mut changed = false;
+
+                        changed |= draw_row(ui, t.scan_labels[1], &mut |ui| {
+                            segmented(ui, p, &mut self.scan_source, &t.scan_sources, false)
+                        });
+                        changed |= draw_row(ui, t.scan_labels[2], &mut |ui| {
+                            segmented(ui, p, &mut self.scan_mode, &t.scan_modes, false)
+                        });
+                        changed |= draw_row(ui, t.scan_labels[3], &mut |ui| {
+                            segmented(
+                                ui,
+                                p,
+                                &mut self.scan_dpi,
+                                &["150 dpi", "300 dpi", "600 dpi"],
+                                false,
+                            )
+                        });
+                        changed |= draw_row(ui, t.scan_labels[4], &mut |ui| {
+                            segmented(
+                                ui,
+                                p,
+                                &mut self.scan_format,
+                                &["PDF", "PDF (OCR)", "PNG"],
+                                false,
+                            )
+                        });
+
+                        if changed {
+                            self.save_settings();
+                            self.hop(self.focused_row);
+                        }
+                    });
+
+                // Quick actions bar
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    if accent_outline_btn(ui, p, &format!("?  {}", ex.k_doctor), true).clicked() {
+                        self.open_doctor();
+                    }
+                    if accent_outline_btn(ui, p, &format!("+  {}", t.btn_add), self.busy.is_none())
+                        .clicked()
+                    {
+                        self.open_add_printer();
+                    }
+                    if subtle_btn(ui, p, "↻").clicked() {
+                        self.refresh_devices();
+                    }
+                    if !self.recent.is_empty()
+                        && subtle_btn(
+                            ui,
+                            p,
+                            &format!("×  {} ({})", t.labels[R_FILE], self.recent.len()),
+                        )
+                        .clicked()
+                    {
+                        self.recent.clear();
+                        self.save_settings();
                     }
                 });
             });
@@ -3801,12 +4972,12 @@ impl GuiApp {
         let title = match &self.modal {
             Modal::Pages(on) => {
                 let n = on.iter().filter(|b| **b).count();
-                fill(t().pages_title, &[("n", &n), ("all", &on.len())])
+                gui_title(&fill(t().pages_title, &[("n", &n), ("all", &on.len())]))
             }
-            Modal::Queue(_) => t().queue_title.into(),
-            Modal::AddPrinter { .. } => t().add_title.into(),
-            Modal::Flip { .. } => t().duplex_title.into(),
-            Modal::Doctor(_) => extra().doctor_title.into(),
+            Modal::Queue(_) => gui_title(t().queue_title),
+            Modal::AddPrinter { .. } => gui_title(t().add_title),
+            Modal::Flip { .. } => gui_title(t().duplex_title),
+            Modal::Doctor(_) => gui_title(extra().doctor_title),
             Modal::None => String::new(),
         };
 
@@ -3816,6 +4987,7 @@ impl GuiApp {
         let mut cancel_job_id: Option<(String, String)> = None;
         let mut add_target: Option<(String, String)> = None;
         let mut recheck_doctor = false;
+        let mut open_add_from_doctor = false;
         let tick = self.started.elapsed().as_millis() as usize;
         let status_snapshot = self.status.clone();
 
@@ -3860,9 +5032,24 @@ impl GuiApp {
                         });
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         let all = on.iter().all(|b| *b);
-                        if subtle_btn(ui, p, if all { t().none } else { t().all }).clicked() {
-                            on.iter_mut().for_each(|b| *b = !all);
+                        let none = on.iter().all(|b| !*b);
+                        if toggle_pill(ui, p, t().all, all, 24.0).clicked() {
+                            on.iter_mut().for_each(|b| *b = true);
+                        }
+                        if toggle_pill(ui, p, t().none, none, 24.0).clicked() {
+                            on.iter_mut().for_each(|b| *b = false);
+                        }
+                        if toggle_pill(ui, p, "1, 3, 5…", false, 24.0).clicked() {
+                            for (i, b) in on.iter_mut().enumerate() {
+                                *b = i % 2 == 0;
+                            }
+                        }
+                        if toggle_pill(ui, p, "2, 4, 6…", false, 24.0).clicked() {
+                            for (i, b) in on.iter_mut().enumerate() {
+                                *b = i % 2 == 1;
+                            }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if primary_btn(ui, p, t().k_done, true).clicked() {
@@ -4020,12 +5207,13 @@ impl GuiApp {
                 Modal::Flip { .. } => {
                     // Exact soul of PrinterTUI manual duplex: instructions on the left,
                     // live 15-frame animated pixel-art sheet flip on the right!
+                    let clean_flip = gui_clean(&status_snapshot);
                     ui.horizontal_top(|ui| {
                         ui.allocate_ui_with_layout(
                             Vec2::new(350.0, 200.0),
                             Layout::top_down(Align::LEFT),
                             |ui| {
-                                ui.label(RichText::new(&status_snapshot).color(p.text).size(13.5));
+                                ui.label(RichText::new(clean_flip).color(p.text).size(13.5));
                             },
                         );
                         ui.add_space(12.0);
@@ -4034,7 +5222,7 @@ impl GuiApp {
                             Layout::top_down(Align::Center),
                             |ui| {
                                 let (grid, caption) = pet::flip_grid(tick / 350);
-                                draw_pixel_grid(ui, &grid, 0, 6.0, Vec2::new(124.0, 136.0));
+                                let _ = draw_pixel_grid(ui, &grid, 0, 6.0, Vec2::new(124.0, 136.0));
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(t().flip[caption])
@@ -4062,11 +5250,12 @@ impl GuiApp {
                     });
                 }
                 Modal::Doctor(report) => {
+                    let clean_report = gui_clean(report);
                     egui::ScrollArea::vertical()
                         .max_height(320.0)
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            for line in report.lines() {
+                            for line in clean_report.lines() {
                                 if line.is_empty() {
                                     ui.add_space(6.0);
                                 } else if let Some(rest) = line.strip_prefix("✓ ") {
@@ -4104,8 +5293,19 @@ impl GuiApp {
                         });
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if accent_outline_btn(ui, p, "↻", true).clicked() {
                             recheck_doctor = true;
+                        }
+                        if accent_outline_btn(
+                            ui,
+                            p,
+                            &format!("+  {}", t().btn_add),
+                            self.busy.is_none(),
+                        )
+                        .clicked()
+                        {
+                            open_add_from_doctor = true;
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if primary_btn(ui, p, t().k_done, true).clicked() {
@@ -4125,8 +5325,7 @@ impl GuiApp {
             self.modal = Modal::None;
         }
         if submit_back {
-            let res = self.back_side();
-            self.show(res);
+            self.submit_back_side();
         }
         if let Some(spec) = apply_pages {
             self.pages = spec;
@@ -4159,6 +5358,10 @@ impl GuiApp {
             self.modal = Modal::None;
             self.open_doctor();
         }
+        if open_add_from_doctor {
+            self.modal = Modal::None;
+            self.open_add_printer();
+        }
     }
 }
 
@@ -4168,8 +5371,8 @@ fn draw_pixel_grid(
     pad_cols: usize,
     px: f32,
     box_size: Vec2,
-) {
-    let (rect, _) = ui.allocate_exact_size(box_size, Sense::hover());
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(box_size, Sense::click());
     let painter = ui.painter();
     let origin = Pos2::new(
         (rect.left() + pad_cols as f32 * px).round(),
@@ -4188,11 +5391,12 @@ fn draw_pixel_grid(
             );
         }
     }
+    resp
 }
 
 fn draw_mini_printer_badge(ui: &mut egui::Ui) {
     let (rows, _) = pet::printer_grid(Act::Idle, Work::None, Mood::Fine, 0);
-    draw_pixel_grid(ui, &rows, 0, 1.3, Vec2::new(26.0, 14.0));
+    let _ = draw_pixel_grid(ui, &rows, 0, 1.3, Vec2::new(26.0, 14.0));
 }
 
 /// Crisp pixel-art page illustration for empty Print/Scan preview wells (zero font-glyph fallback).
@@ -4361,12 +5565,17 @@ fn draw_ink_tanks(
     });
 }
 
-fn draw_fitted_page(ui: &mut egui::Ui, p: Palette, tex: &TextureHandle, dimmed: bool) {
+fn draw_fitted_page(
+    ui: &mut egui::Ui,
+    p: Palette,
+    tex: &TextureHandle,
+    dimmed: bool,
+) -> egui::Response {
     let avail = ui.available_size();
     let tex_size = tex.size_vec2();
     let scale = (avail.x / tex_size.x.max(1.0)).min(avail.y / tex_size.y.max(1.0));
     let draw_size = (tex_size * scale).max(Vec2::splat(16.0));
-    let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(avail, Sense::click());
     let img_rect = Rect::from_center_size(rect.center(), draw_size);
     let painter = ui.painter();
     // Subtle paper drop shadow
@@ -4392,6 +5601,7 @@ fn draw_fitted_page(ui: &mut egui::Ui, p: Palette, tex: &TextureHandle, dimmed: 
         Stroke::new(1.0_f32, if dimmed { p.red } else { p.border_strong }),
         StrokeKind::Outside,
     );
+    resp
 }
 
 fn segmented(
@@ -4420,8 +5630,9 @@ fn segmented(
                     let btn = egui::Button::new(RichText::new(label).color(fg).size(12.5))
                         .fill(if on { p.accent } else { Color32::TRANSPARENT })
                         .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(4));
-                    if ui.add_sized([0.0, 22.0], btn).clicked() && !on {
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(Vec2::new(0.0, 22.0));
+                    if ui.add(btn).clicked() && !on {
                         *current = i;
                         changed = true;
                     }
@@ -4440,8 +5651,9 @@ fn stepper_arrow(ui: &mut egui::Ui, p: Palette, glyph: &str, enabled: bool) -> e
     )
     .fill(p.control)
     .stroke(Stroke::new(1.0_f32, p.border))
-    .corner_radius(CornerRadius::same(5));
-    ui.add_enabled(enabled, |ui: &mut egui::Ui| ui.add_sized([24.0, 24.0], btn))
+    .corner_radius(CornerRadius::same(5))
+    .min_size(Vec2::new(24.0, 24.0));
+    ui.add_enabled(enabled, btn)
 }
 
 fn primary_btn(ui: &mut egui::Ui, p: Palette, label: &str, enabled: bool) -> egui::Response {
@@ -4453,9 +5665,10 @@ fn primary_btn(ui: &mut egui::Ui, p: Palette, label: &str, enabled: bool) -> egu
     )
     .fill(if enabled { p.accent } else { p.border })
     .stroke(Stroke::NONE)
-    .corner_radius(CornerRadius::same(6));
+    .corner_radius(CornerRadius::same(6))
+    .min_size(Vec2::new(0.0, 30.0));
     ui.add_enabled(enabled, |ui: &mut egui::Ui| {
-        let resp = ui.add_sized([0.0, 30.0], btn);
+        let resp = ui.add(btn);
         if resp.hovered() && enabled {
             ui.painter().rect_filled(
                 resp.rect,
@@ -4481,16 +5694,42 @@ fn accent_outline_btn(ui: &mut egui::Ui, p: Palette, label: &str, enabled: bool)
     )
     .fill(p.control)
     .stroke(Stroke::new(1.0_f32, if enabled { p.accent } else { p.border }))
-    .corner_radius(CornerRadius::same(6));
-    ui.add_enabled(enabled, |ui: &mut egui::Ui| ui.add_sized([0.0, 30.0], btn))
+    .corner_radius(CornerRadius::same(6))
+    .min_size(Vec2::new(0.0, 30.0));
+    ui.add_enabled(enabled, btn)
 }
 
 fn subtle_btn(ui: &mut egui::Ui, p: Palette, label: &str) -> egui::Response {
     let btn = egui::Button::new(RichText::new(label).color(p.text).size(12.5))
         .fill(p.control)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(6));
-    ui.add_sized([0.0, 26.0], btn)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(Vec2::new(0.0, 26.0));
+    ui.add(btn)
+}
+
+fn toggle_pill(
+    ui: &mut egui::Ui,
+    p: Palette,
+    label: &str,
+    active: bool,
+    h: f32,
+) -> egui::Response {
+    let fg = if active { Color32::WHITE } else { p.text };
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .color(fg)
+            .size(if h <= 22.0 { 11.5 } else { 12.5 }),
+    )
+    .fill(if active { p.accent } else { p.control })
+    .stroke(if active {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0_f32, p.border)
+    })
+    .corner_radius(CornerRadius::same(6))
+    .min_size(Vec2::new(0.0, h));
+    ui.add(btn)
 }
 
 #[cfg(test)]
@@ -4540,5 +5779,102 @@ mod tests {
         assert_eq!(restored.theme, 2);
         assert!(!restored.mascot);
         assert_eq!(restored.lang, "es");
+    }
+
+    #[test]
+    fn gui_text_cleaners_strip_terminal_hints() {
+        for tr in i18n::ALL {
+            for raw_title in [tr.add_title, tr.pages_title, tr.queue_title] {
+                let clean = gui_title(raw_title);
+                assert!(!clean.is_empty());
+                assert!(!clean.ends_with(')'));
+                assert!(!clean.ends_with('）'));
+            }
+            let feed = first_sentence(tr.feed_me);
+            assert!(feed.len() < tr.feed_me.len());
+            assert!(!feed.contains("Enter"));
+            let flip = gui_clean(tr.flip_steps);
+            assert!(!flip.contains("Enter ="));
+            assert!(!flip.contains("Esc ="));
+            let scanned = gui_clean(tr.scanned);
+            assert!(!scanned.contains("H/L"));
+            assert!(!scanned.contains("dd "));
+        }
+    }
+
+    #[test]
+    fn gui_settings_and_tabs_render_without_config_file_dump() {
+        let ctx = egui::Context::default();
+        let mut app = GuiApp::new_state(false, "test/fisica_3paginas.pdf".into(), true);
+        for tab in [Tab::Print, Tab::Scan, Tab::Settings] {
+            app.switch_tab(tab);
+            assert!(!app.chat().contains("Enter"));
+            assert!(!app.chat().contains("~/.config"));
+            assert!(!app.chat().contains("i "));
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.render_ui(ctx);
+            });
+        }
+        app.modal = Modal::Pages(vec![true, false, true]);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.render_ui(ctx);
+        });
+    }
+
+    #[test]
+    fn gui_preview_succeeds_during_concurrent_print_prep() {
+        let pdf = "test/fisica_3paginas.pdf";
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                s.spawn(move || {
+                    if i % 2 == 0 {
+                        let template = Job {
+                            printer: "dummy".into(),
+                            file: String::new(),
+                            copies: 1,
+                            pages: None,
+                            sides: false,
+                            color: false,
+                            paper: "A4",
+                            per_sheet: 1,
+                            reverse: false,
+                            collate: true,
+                            quality: 4,
+                        };
+                        let opts = BatchOpts {
+                            pages_spec: String::new(),
+                            reverse: false,
+                            reverse_back: false,
+                            auto: false,
+                            duplex: true,
+                            use_range: true,
+                            dummy: true,
+                        };
+                        let scaled = printable(pdf, 85, "A4").unwrap();
+                        let res = prepare_pdfs_bg(&template, vec![scaled.clone()], &opts);
+                        assert!(res.is_ok());
+                        let (padded, front, back) =
+                            prepare_duplex(&scaled, 3, &[1, 2, 3], 1).unwrap();
+                        assert_eq!(front, vec![1, 3]);
+                        assert_eq!(back, vec![2, 4]);
+                        assert_eq!(page_count(&padded), Some(4));
+                    } else {
+                        let key = ViewKey {
+                            file: pdf.into(),
+                            pages: String::new(),
+                            paper: "A4",
+                            per_sheet: 1,
+                            scale: 100,
+                            idx: 0,
+                            color: i == 1,
+                        };
+                        let view = render_view(&key).expect("preview must succeed during print");
+                        assert_eq!(view.total_pages, 3);
+                        assert_eq!(view.page_num, 1);
+                        assert_eq!(view.count, 3);
+                    }
+                });
+            }
+        });
     }
 }
