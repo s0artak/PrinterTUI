@@ -2208,6 +2208,9 @@ pub struct Extra {
     pub doc_net: &'static str,
     pub doc_no_net: &'static str,
     pub doc_legacy: &'static str,
+    pub hit_and_run: &'static str,
+    pub hit_and_run_chat: &'static str,
+    pub hit_and_run_wait: &'static str,
 }
 
 pub fn extra() -> &'static Extra {
@@ -2235,6 +2238,9 @@ const EXTRA: [Extra; 10] = [
         doc_net: "• Network printers ready to add ({n}): select Add printer on the Print tab.",
         doc_no_net: "• No IPP printers found on Wi-Fi/LAN. Check that the printer is on the same network (not Guest Wi-Fi / VPN), or select Add printer → a to enter its IP.",
         doc_legacy: "• Legacy queue ({list}): enable IPP / AirPrint on the printer for live ink levels.",
+        hit_and_run: "Hit & Run",
+        hit_and_run_chat: "Hit & Run: prints fronts, waits 20s for you to flip the stack, then prints backs automatically.",
+        hit_and_run_wait: "Printing back side in {s}s",
     },
     // zh
     Extra {
@@ -2256,6 +2262,9 @@ const EXTRA: [Extra; 10] = [
         doc_net: "• 发现 {n} 台可添加的网络打印机：请在“打印”页选择“添加打印机”。",
         doc_no_net: "• 未在局域网发现 IPP 打印机。请确认打印机与电脑在同一网络（非访客 Wi-Fi 或 VPN），或选择“添加打印机 → a”输入 IP。",
         doc_legacy: "• 旧协议队列 ({list})：在打印机网页设置中启用 IPP / AirPrint 可显示实时墨量。",
+        hit_and_run: "Hit & Run",
+        hit_and_run_chat: "Hit & Run：先打印正面，等待 20 秒让你翻面放好纸后自动打印背面。",
+        hit_and_run_wait: "{s} 秒后打印背面",
     },
     // hi
     Extra {
@@ -2277,6 +2286,9 @@ const EXTRA: [Extra; 10] = [
         doc_net: "• नेटवर्क पर {n} प्रिंटर मिले: प्रिंट टैब में 'प्रिंटर जोड़ें' चुनें।",
         doc_no_net: "• नेटवर्क पर कोई IPP प्रिंटर नहीं मिला। जाँचें कि प्रिंटर उसी Wi-Fi पर है (Guest Wi-Fi / VPN नहीं), या 'प्रिंटर जोड़ें → a' से IP लिखें।",
         doc_legacy: "• पुराना प्रोटोकॉल ({list}): लाइव स्याही स्तर के लिए प्रिंटर पर IPP / AirPrint चालू करें।",
+        hit_and_run: "Hit & Run",
+        hit_and_run_chat: "Hit & Run: पहले सामने छापेगा, फिर गड्डी पलटने के लिए 20 सेकंड रुककर अपने आप पीछे छापेगा।",
+        hit_and_run_wait: "{s} सेकंड में पीछे की छपाई",
     },
     // es
     Extra {
@@ -2298,6 +2310,9 @@ const EXTRA: [Extra; 10] = [
         doc_net: "• Impresoras en red listas para añadir ({n}): elige Añadir impresora en Imprimir.",
         doc_no_net: "• No aparecen impresoras IPP en la red. Comprueba que esté en el mismo Wi-Fi (no red de invitados ni VPN), o usa Añadir impresora → a para poner su IP.",
         doc_legacy: "• Cola clásica ({list}): activa IPP / AirPrint en la impresora para ver niveles de tinta en vivo.",
+        hit_and_run: "Hit & Run",
+        hit_and_run_chat: "Hit & Run: imprime las delanteras, espera 20 s para dar la vuelta al montón e imprime los dorsos sola.",
+        hit_and_run_wait: "Imprimiendo dorsos en {s} s",
     },
     // ar
     Extra {
@@ -2319,6 +2334,9 @@ const EXTRA: [Extra; 10] = [
         doc_net: "• طابعات شبكة جاهزة للإضافة ({n}): اختر إضافة طابعة في تبويب طباعة.",
         doc_no_net: "• لم يُعثر على طابعات IPP على الشبكة. تأكد أنها على نفس شبكة Wi-Fi (وليست شبكة ضيوف أو VPN)، أو اختر إضافة طابعة ← a لإدخال العنوان.",
         doc_legacy: "• منفذ قديم ({list}): فعّل IPP / AirPrint في الطابعة لعرض مستوى الحبر مباشرة.",
+        hit_and_run: "Hit & Run",
+        hit_and_run_chat: "Hit & Run: يطبع الوجه الأول، ثم ينتظر 20 ثانية لتقلب الرزمة ويطبع الوجه الخلفي تلقائياً.",
+        hit_and_run_wait: "طباعة الوجه الخلفي خلال {s} ث",
     },
     // fr
     Extra {
@@ -2340,6 +2358,9 @@ const EXTRA: [Extra; 10] = [
         doc_net: "• Imprimantes réseau prêtes à ajouter ({n}) : choisissez Ajouter une imprimante.",
         doc_no_net: "• Aucune imprimante IPP trouvée sur le réseau. Vérifiez le Wi-Fi (pas de Wi-Fi invité ni VPN), ou Ajouter une imprimante → a pour saisir son IP.",
         doc_legacy: "• File ancienne ({list}) : activez IPP / AirPrint sur l'imprimante pour voir le niveau d'encre.",
+        hit_and_run: "Hit & Run",
+        hit_and_run_chat: "Hit & Run : imprime les rectos, attend 20 s pour retourner la pile, puis imprime les versos automatiquement.",
+        hit_and_run_wait: "Impression du verso dans {s} s",
     },
     // bn
     Extra {
@@ -2361,6 +2382,9 @@ const EXTRA: [Extra; 10] = [
         doc_net: "• নেটওয়ার্কে {n}টি প্রিন্টার পাওয়া গেছে: 'প্রিন্টার যোগ করুন' বেছে নিন।",
         doc_no_net: "• নেটওয়ার্কে কোনো IPP প্রিন্টার পাওয়া যায়নি। একই Wi-Fi-তে আছে কি না দেখুন (Guest Wi-Fi / VPN নয়), অথবা 'প্রিন্টার যোগ করুন → a' দিয়ে IP লিখুন।",
         doc_legacy: "• পুরনো কিউ ({list}): সরাসরি কালির মাত্রা দেখতে প্রিন্টারে IPP / AirPrint চালু করুন।",
+        hit_and_run: "Hit & Run",
+        hit_and_run_chat: "Hit & Run: সামনের দিক ছাপিয়ে পাতা উল্টানোর জন্য ২০ সেকেন্ড অপেক্ষা করে নিজেই পেছনের দিক ছাপাবে।",
+        hit_and_run_wait: "{s} সেকেন্ডে পেছনের দিক ছাপানো হবে",
     },
     // pt
     Extra {
@@ -2382,6 +2406,9 @@ const EXTRA: [Extra; 10] = [
         doc_net: "• Impressoras de rede prontas ({n}): selecione Adicionar impressora na aba Imprimir.",
         doc_no_net: "• Nenhuma impressora IPP encontrada na rede. Verifique se está no mesmo Wi-Fi (sem rede de convidados/VPN), ou use Adicionar impressora → a para digitar o IP.",
         doc_legacy: "• Fila antiga ({list}): ative IPP / AirPrint na impressora para ver níveis de tinta.",
+        hit_and_run: "Hit & Run",
+        hit_and_run_chat: "Hit & Run: imprime as frentes, espera 20 s para virar a pilha e imprime os versos sozinha.",
+        hit_and_run_wait: "Imprimindo versos em {s} s",
     },
     // ru
     Extra {
@@ -2403,6 +2430,9 @@ const EXTRA: [Extra; 10] = [
         doc_net: "• Найдены сетевые принтеры ({n}): выберите «Добавить принтер» на вкладке Печать.",
         doc_no_net: "• Принтеры IPP в сети не найдены. Проверьте, что принтер в той же Wi-Fi сети (не гостевой и без VPN), или нажмите «Добавить принтер → a» для ввода IP.",
         doc_legacy: "• Устаревший протокол ({list}): включите IPP / AirPrint на принтере для показа уровня чернил.",
+        hit_and_run: "Hit & Run",
+        hit_and_run_chat: "Hit & Run: печатает лицевые, ждёт 20 с, пока вы перевернёте стопку, и сама печатает обороты.",
+        hit_and_run_wait: "Печать оборота через {s} с",
     },
     // id
     Extra {
@@ -2424,6 +2454,9 @@ const EXTRA: [Extra; 10] = [
         doc_net: "• Printer jaringan siap ditambahkan ({n}): pilih Tambah printer di tab Cetak.",
         doc_no_net: "• Tidak ada printer IPP di jaringan. Pastikan di Wi-Fi yang sama (bukan Wi-Fi tamu / VPN), atau pilih Tambah printer → a untuk mengetik IP.",
         doc_legacy: "• Antrean lama ({list}): aktifkan IPP / AirPrint di printer untuk melihat tinta langsung.",
+        hit_and_run: "Hit & Run",
+        hit_and_run_chat: "Hit & Run: cetak sisi depan, tunggu 20 dtk untuk membalik tumpukan, lalu cetak sisi belakang otomatis.",
+        hit_and_run_wait: "Mencetak sisi belakang dalam {s} dtk",
     },
 ];
 

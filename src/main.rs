@@ -63,6 +63,7 @@ const FOLDER: usize = 5;
 const GRAPHICS_PREFS: [&str; 4] = ["auto", "kitty", "sixel", "blocks"];
 const DUMMY_QUEUE: &str = "printertui-demo";
 const DUMMY_SCANNER: &str = "dummy";
+const HIT_AND_RUN_WAIT: Duration = Duration::from_secs(20);
 const FILE: usize = 1;
 const PAGES: usize = 5;
 const SCALE: usize = 9;
@@ -144,8 +145,9 @@ enum Mode {
     Pages { on: Vec<bool>, state: ListState, visual: Option<usize> },
     /// Manual duplex: `job` is the front job while it is still printing, `steps` the flip
     /// instructions shown after it, `back` the back-side job and its page count, `files[next..]`
-    /// the files still to print, `use_range` whether `app.pages` applies.
-    Flip { job: Option<String>, steps: String, back: (Job, usize), files: Vec<String>, next: usize, use_range: bool },
+    /// the files still to print, `use_range` whether `app.pages` applies, and `auto_at` when
+    /// Hit & Run mode should send the back side automatically.
+    Flip { job: Option<String>, steps: String, back: (Job, usize), files: Vec<String>, next: usize, use_range: bool, auto_at: Option<Instant> },
     /// Print queue popup: (job number, description), refreshed every second.
     Queue(Vec<(String, String)>, ListState),
     /// Printer Doctor diagnostic popup (`?`).
@@ -173,6 +175,7 @@ struct App {
     recent: Vec<String>,
     color: bool,
     duplex: bool,
+    hit_and_run: bool,
     reverse_back: bool,
     /// One-sided: last page (and file) first, for printers that stack the pages face up.
     reverse: bool,
@@ -259,6 +262,10 @@ pub fn main() -> std::io::Result<()> {
     // the files to print, `;`-separated like the File field
     let file = args.iter().filter(|a| !a.starts_with('-')).cloned().collect::<Vec<_>>().join("; ");
     let mut app = new_app(args.iter().any(|a| a == "--scan"), file, dummy);
+    if args.iter().any(|a| a == "--hit-and-run") {
+        app.duplex = true;
+        app.hit_and_run = true;
+    }
     app.save_as = default_scan_name(&app.scan_folder);
     if dummy {
         app.status = extra().demo_status.into();
@@ -325,6 +332,7 @@ fn new_app(scan: bool, file: String, dummy: bool) -> App {
         recent: Vec::new(),
         color: false,
         duplex: false,
+        hit_and_run: false,
         reverse_back: false,
         reverse: false,
         pages: String::new(),
@@ -435,6 +443,7 @@ usage: printertui [file...]          open, with these files loaded
        printertui --dummy [file...]   open with a simulated printer & scanner
        printertui --scan             open on the Scan tab
        printertui --print [file...]  print with the saved settings and exit
+       printertui --hit-and-run      start in Hit & Run duplex mode (20s wait)
        printertui --version
        printertui --help
 
@@ -449,6 +458,10 @@ i types, ? opens Printer Doctor, q quits.",
 fn print_files(args: &[String]) -> std::io::Result<()> {
     let files: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).map(|f| expand_home(f)).collect();
     let mut app = new_app(false, files.join("; "), false);
+    if args.iter().any(|a| a == "--hit-and-run") {
+        app.duplex = true;
+        app.hit_and_run = true;
+    }
     app.backend = backend_problem();
     if app.backend.is_none() {
         app.printers = printers();
@@ -476,7 +489,41 @@ fn print_now(app: &mut App) -> Result<String, String> {
     let (scale, paper) = (SCALES[app.scale], PAPERS[app.paper]);
     let auto = app.auto_duplex();
     if app.duplex && !auto {
-        return Err("Manual double-sided needs the app: run printertui and print there.".into());
+        if !app.hit_and_run {
+            return Err("Manual double-sided needs the app: run printertui and print there.".into());
+        }
+        let pdfs: Vec<String> = files.iter().map(|f| printable(f, scale, paper)).collect::<Result<_, _>>()?;
+        let mut prepared = Vec::with_capacity(pdfs.len());
+        let per_sheet = PER_SHEET[app.per_sheet] as usize;
+        for pdf in pdfs {
+            let total = page_count(&pdf).ok_or(t().unreadable_pdf)?;
+            let pages = parse_ranges(&app.pages, total)?;
+            prepared.push((total, pages, pdf));
+        }
+        let mut out = Vec::new();
+        for (total, pages, pdf) in prepared {
+            let (pdf, front, back) = prepare_duplex(&pdf, total, &pages, per_sheet)?;
+            let front_id = submit(&app.job(&pdf, Some(join(&front)), false, true))?;
+            out.push(front_id.clone());
+            if back.is_empty() {
+                continue;
+            }
+            if let Some(jid) = job_id(&front_id) {
+                loop {
+                    let (state, _) = job_progress(jid);
+                    if state == 9 {
+                        break;
+                    }
+                    if state >= 7 {
+                        return Err(t().back_cancelled.into());
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            std::thread::sleep(HIT_AND_RUN_WAIT);
+            out.push(submit(&app.job(&pdf, Some(join(&back)), app.reverse_back, true))?);
+        }
+        return Ok(out.join("\n"));
     }
     let pdfs: Vec<String> = files.iter().map(|f| printable(f, scale, paper)).collect::<Result<_, _>>()?;
     let jobs = app.prepare_batch(pdfs, auto, true)?;
@@ -540,11 +587,10 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
         if app.last_poll.elapsed() >= Duration::from_secs(1) {
             app.last_poll = Instant::now();
             if app.dummy {
-                if let Mode::Flip { job, steps, .. } = &mut app.mode
-                    && job.as_deref().is_some_and(|id| !dummy_job_active(&app.dummy_jobs, id))
+                if let Mode::Flip { job: Some(id), .. } = &app.mode
+                    && !dummy_job_active(&app.dummy_jobs, id)
                 {
-                    *job = None;
-                    app.status = std::mem::take(steps);
+                    app.flip_front_done();
                 }
                 if let Mode::Queue(jobs, _) = &mut app.mode {
                     *jobs = dummy_queue(&app.dummy_jobs);
@@ -578,10 +624,11 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
                             states.iter().find(|(sid, _)| sid == id).map_or_else(|| if job_active(id) { 5 } else { 9 }, |(_, (s, _))| *s)
                         });
                         Box::new(move |app: &mut App| {
-                            if let (Some(state), Mode::Flip { job, steps, .. }) = (flip_state, &mut app.mode) {
+                            if let Some(state) = flip_state
+                                && matches!(app.mode, Mode::Flip { .. })
+                            {
                                 if state == 9 {
-                                    *job = None;
-                                    app.status = std::mem::take(steps);
+                                    app.flip_front_done();
                                 } else if state >= 7 {
                                     app.mode = Mode::Main;
                                     app.status = t().back_cancelled.into();
@@ -601,6 +648,7 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
                 }
             }
         }
+        app.maybe_auto_back();
         // pages keep coming out while the jobs print, also after a hop or a jam
         if !app.printing.is_empty() && app.act.done() {
             app.act = Act::Print(Instant::now(), 0);
@@ -1173,7 +1221,18 @@ impl App {
                 self.file = self.recent[step(i, n)].clone();
             }
             2 => self.color = !self.color,
-            3 => self.duplex = !self.duplex,
+            3 => {
+                let cur = match (self.duplex, self.hit_and_run) {
+                    (false, _) => 0,
+                    (true, false) => 1,
+                    (true, true) => 2,
+                };
+                (self.duplex, self.hit_and_run) = match step(cur, 3) {
+                    1 => (true, false),
+                    2 => (true, true),
+                    _ => (false, false),
+                };
+            }
             4 if !self.duplex => self.reverse = !self.reverse,
             4 => self.reverse_back = !self.reverse_back,
             6 => self.paper = step(self.paper, PAPERS.len()),
@@ -1264,7 +1323,13 @@ impl App {
                 }
             },
             2 => pick(if self.color { t().color } else { t().grayscale }),
-            3 => pick(if self.duplex { t().double_sided } else { t().single_sided }),
+            3 => pick(if self.hit_and_run {
+                extra().hit_and_run
+            } else if self.duplex {
+                t().double_sided
+            } else {
+                t().single_sided
+            }),
             4 if !self.duplex => pick(if self.reverse { t().reversed } else { t().normal }),
             4 => pick(if self.reverse_back { t().reversed } else { t().normal }),
             PAGES if self.pages.is_empty() && !matches!(self.mode, Mode::Insert) => t().all.into(),
@@ -1391,11 +1456,11 @@ impl App {
         let path = config_path().ok_or(std::io::Error::other("HOME is not set"))?;
         std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
         let mut text = format!(
-            "printer={}\ncolor={}\nduplex={}\nreverse_back={}\nreverse={}\npaper={}\ncopies={}\nper_sheet={}\nscale={}\nquality={}\n\
+            "printer={}\ncolor={}\nduplex={}\nhit_and_run={}\nreverse_back={}\nreverse={}\npaper={}\ncopies={}\nper_sheet={}\nscale={}\nquality={}\n\
              scanner={}\nscan_source={}\nscan_mode={}\nscan_dpi={}\nscan_format={}\n\
              lang={}\ntheme={}\nvolume={}\nmascot={}\ngraphics={}\nscan_folder={}\n",
             self.printers.get(self.printer).map_or(self.printer_pref.as_str(), String::as_str),
-            self.color, self.duplex, self.reverse_back, self.reverse, PAPERS[self.paper], self.copies, PER_SHEET[self.per_sheet], SCALES[self.scale], QUALITIES[self.quality],
+            self.color, self.duplex, self.hit_and_run, self.reverse_back, self.reverse, PAPERS[self.paper], self.copies, PER_SHEET[self.per_sheet], SCALES[self.scale], QUALITIES[self.quality],
             self.scanners.as_ref().and_then(|l| l.get(self.scanner)).map_or(self.scanner_pref.as_str(), |(d, _)| d.as_str()),
             SCAN_SOURCES[self.scan_source], SCAN_MODES[self.scan_mode], SCAN_DPI[self.scan_dpi], SCAN_FORMATS[self.scan_format],
             // an empty language follows the system's
@@ -1416,7 +1481,18 @@ impl App {
                 self.printer = self.printers.iter().position(|p| p == v).unwrap_or(self.printer);
             }
             "color" => self.color = b.unwrap_or(self.color),
-            "duplex" => self.duplex = b.unwrap_or(self.duplex),
+            "duplex" => {
+                self.duplex = b.unwrap_or(self.duplex);
+                if !self.duplex {
+                    self.hit_and_run = false;
+                }
+            }
+            "hit_and_run" => {
+                self.hit_and_run = b.unwrap_or(self.hit_and_run);
+                if self.hit_and_run {
+                    self.duplex = true;
+                }
+            }
             "reverse_back" => self.reverse_back = b.unwrap_or(self.reverse_back),
             "reverse" => self.reverse = b.unwrap_or(self.reverse),
             "paper" => self.paper = PAPERS.iter().position(|p| *p == v).unwrap_or(self.paper),
@@ -1491,7 +1567,7 @@ impl App {
 
     /// True when the selected printer prints both sides by itself, so Double-sided needs no flipping.
     fn auto_duplex(&self) -> bool {
-        !self.dummy && self.duplex && self.printers.get(self.printer).is_some_and(|q| supports_duplex(q))
+        !self.dummy && !self.hit_and_run && self.duplex && self.printers.get(self.printer).is_some_and(|q| supports_duplex(q))
     }
 
     /// Sends a job and follows it in the bubble; `pages` is how many it prints, before number-up and copies.
@@ -1635,10 +1711,27 @@ impl App {
             // unparsable lp output: "" is never listed as active, so the steps show right away
             let job = Some(job_id(&id).unwrap_or_default().to_string());
             let back = (self.job(&pdf, Some(join(&back)), self.reverse_back, true), back.len());
-            self.mode = Mode::Flip { job, steps, back, files, next: i, use_range };
+            self.mode = Mode::Flip { job, steps, back, files, next: i, use_range, auto_at: None };
             return Ok(wait);
         }
         Ok(done.trim_end().to_string())
+    }
+
+    fn flip_front_done(&mut self) {
+        if let Mode::Flip { job, steps, auto_at, .. } = &mut self.mode {
+            *job = None;
+            self.status = std::mem::take(steps);
+            *auto_at = self.hit_and_run.then(|| Instant::now() + HIT_AND_RUN_WAIT);
+        }
+    }
+
+    fn maybe_auto_back(&mut self) {
+        if let Mode::Flip { job: None, auto_at: Some(deadline), .. } = self.mode
+            && Instant::now() >= deadline
+        {
+            let res = self.back_side();
+            self.show(res);
+        }
     }
 
     fn back_side(&mut self) -> Result<String, String> {
@@ -1761,6 +1854,7 @@ impl App {
             FILE => t().other_files.into(),
             2 if self.color => t().colors.into(),
             2 => t().grayscale_chat.into(),
+            3 if self.hit_and_run => extra().hit_and_run_chat.into(),
             3 if self.duplex => t().duplex_chat.into(),
             3 => t().one_side.into(),
             4 if !self.duplex => t().order_chat.into(),
@@ -2506,13 +2600,26 @@ fn draw(f: &mut Frame, app: &mut App) {
             }
             f.render_stateful_widget(list, area, state);
         }
-        Mode::Flip { job, .. } => {
+        Mode::Flip { job, auto_at, .. } => {
             if job.is_none() {
                 let area = popup(f, 100, 18);
-                let block = panel(format!(" {} ", t.duplex_title)).border_style(Style::new().fg(ACCENT));
+                let countdown = auto_at.map(|deadline| {
+                    let secs = deadline.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u64;
+                    fill(ex.hit_and_run_wait, &[("s", &secs)])
+                });
+                let title = match &countdown {
+                    Some(msg) => format!(" {} · {msg} ", t.duplex_title),
+                    None => format!(" {} ", t.duplex_title),
+                };
+                let block = panel(title).border_style(Style::new().fg(ACCENT));
                 let [text, anim] = Layout::horizontal([Constraint::Min(30), Constraint::Length(31)]).areas(block.inner(area));
                 f.render_widget(block, area);
-                f.render_widget(Paragraph::new(status_text.as_str()).wrap(Wrap { trim: false }), text);
+                let mut body: Vec<Line> = status_text.lines().map(|l| Line::from(l.to_string())).collect();
+                if let Some(msg) = countdown {
+                    body.push(Line::default());
+                    body.push(Line::styled(format!("{} · {msg}", ex.hit_and_run), Style::new().fg(ACCENT).bold()));
+                }
+                f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), text);
                 let (art, caption) = pet::flip(tick / 350);
                 let mut lines: Vec<Line> = art.into_iter().map(|l| l.centered()).collect();
                 lines.push(Line::default());
@@ -2756,6 +2863,7 @@ fn kitty_placeholders_stay_intact_around_flip_popup() {
         files: vec![],
         next: 0,
         use_range: false,
+        auto_at: None,
     };
 
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
@@ -2835,9 +2943,64 @@ fn print_progress_stays_monotonic_and_exits_flip_on_cancel() {
         files: vec![],
         next: 0,
         use_range: false,
+        auto_at: None,
     };
     app.apply_job_states(vec![(7, 3)]);
     assert!(app.printing.is_empty());
+    assert!(matches!(app.mode, Mode::Main));
+}
+
+#[test]
+fn hit_and_run_cycles_persists_and_auto_prints_back_after_wait() {
+    let mut app = new_app(false, String::new(), true);
+    app.printers = vec!["dummy-printer".into()];
+    assert_eq!(app.value(3), format!("< {} >", t().single_sided));
+
+    app.sel = 3;
+    app.step_value(true);
+    assert!(app.duplex && !app.hit_and_run);
+    assert_eq!(app.value(3), format!("< {} >", t().double_sided));
+
+    app.step_value(true);
+    assert!(app.duplex && app.hit_and_run);
+    assert_eq!(app.value(3), format!("< {} >", extra().hit_and_run));
+
+    app.step_value(true);
+    assert!(!app.duplex && !app.hit_and_run);
+    app.step_value(false);
+    assert!(app.duplex && app.hit_and_run);
+
+    app.apply("duplex", "false");
+    assert!(!app.duplex && !app.hit_and_run);
+    app.apply("hit_and_run", "true");
+    assert!(app.duplex && app.hit_and_run);
+    assert!(!app.auto_duplex());
+
+    let pdf = "test/fisica_3paginas.pdf";
+    app.duplex(vec![pdf.into()], 0, String::new(), true).unwrap();
+    assert_eq!(app.dummy_jobs.len(), 1);
+
+    // Before the front job finishes, maybe_auto_back does not send the back side
+    app.maybe_auto_back();
+    assert_eq!(app.dummy_jobs.len(), 1);
+
+    // Once the front finishes, Hit & Run starts the 20s countdown and renders it in the popup
+    app.flip_front_done();
+    assert!(matches!(app.mode, Mode::Flip { job: None, auto_at: Some(_), .. }));
+    app.maybe_auto_back();
+    assert_eq!(app.dummy_jobs.len(), 1);
+
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+    term.draw(|f| draw(f, &mut app)).unwrap();
+    let screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+    assert!(screen.contains(extra().hit_and_run));
+
+    // Once the 20s deadline arrives, maybe_auto_back sends the second side automatically
+    if let Mode::Flip { auto_at, .. } = &mut app.mode {
+        *auto_at = Some(Instant::now() - Duration::from_secs(1));
+    }
+    app.maybe_auto_back();
+    assert_eq!(app.dummy_jobs.len(), 2);
     assert!(matches!(app.mode, Mode::Main));
 }
 
@@ -2959,7 +3122,13 @@ fn draw_stage(f: &mut Frame, app: &App, area: ratatui::layout::Rect) {
         None if app.viewing.is_some() && app.tab == Tab::Print && app.status.is_empty() => (format!("{}...", t().drawing_preview), Work::Busy),
         None if !app.printing.is_empty() && !matches!(app.mode, Mode::Flip { job: None, .. }) => (app.progress(), Work::None),
         None if matches!(app.mode, Mode::Flip { job: Some(_), .. }) => (app.status.clone(), Work::None),
-        None if matches!(app.mode, Mode::Flip { job: None, .. }) => (t().flip_time.into(), Work::None),
+        None if matches!(app.mode, Mode::Flip { job: None, .. }) => match app.mode {
+            Mode::Flip { auto_at: Some(deadline), .. } => {
+                let secs = deadline.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u64;
+                (format!("{}...", fill(extra().hit_and_run_wait, &[("s", &secs)])), Work::None)
+            }
+            _ => (t().flip_time.into(), Work::None),
+        },
         None if app.status.is_empty() => (app.complaint().unwrap_or_else(|| app.chat()), Work::None),
         None => (app.status.clone(), Work::None),
     };
