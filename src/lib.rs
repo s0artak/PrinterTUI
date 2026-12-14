@@ -391,11 +391,12 @@ pub fn grid(per_sheet: u32) -> (u32, u32) {
 }
 
 /// One sheet side for the preview: the page images in their grid, left to right and top to
-/// bottom. CUPS turns the sheet sideways for 2 and 6 per sheet; Windows keeps it upright.
+/// bottom. The sheet prints sideways for 2 and 6 per sheet, on every platform, so pages use
+/// the full cell instead of half of it.
 pub fn sheet_png(pages: &[String], paper: &str, per_sheet: u32, out: &str) -> Result<(), String> {
     let (mut cols, mut rows) = grid(per_sheet);
     let (mut pw, mut ph) = paper_inches(paper);
-    if cfg!(unix) && matches!(per_sheet, 2 | 6) {
+    if matches!(per_sheet, 2 | 6) {
         (cols, rows, pw, ph) = (rows, cols, ph, pw);
     }
     let px = 1400.0 / pw.max(ph);

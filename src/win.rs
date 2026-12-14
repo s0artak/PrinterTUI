@@ -309,8 +309,13 @@ fn print_pdf(job: &Job, output: Option<&str>) -> Result<u32, String> {
         sheets.iter().flat_map(|s| std::iter::repeat_n(*s, copies)).collect()
     };
 
-    let landscape = job.per_sheet == 1
-        && pages.first().and_then(|&n| doc.pages().get((n - 1) as PdfPageIndex).ok()).is_some_and(|p| p.is_landscape());
+    // CUPS prints 2 and 6 per sheet sideways so pages use the full cell instead of half of it
+    // (see `grid` and `sheet_png`); match it here, and fall back to the page's own shape otherwise.
+    let landscape = match job.per_sheet {
+        2 | 6 => true,
+        1 => pages.first().and_then(|&n| doc.pages().get((n - 1) as PdfPageIndex).ok()).is_some_and(|p| p.is_landscape()),
+        _ => false,
+    };
     let dm = devmode(&job.printer, job, landscape)?;
     let name = wide(&job.printer);
     let hdc = unsafe { CreateDCW(windows::core::w!("WINSPOOL"), PCWSTR(name.as_ptr()), PCWSTR::null(), Some(dm.as_ptr() as *const DEVMODEW)) };
@@ -345,6 +350,8 @@ fn draw_sheet(hdc: HDC, doc: &PdfDocument, sheet: &[u32], job: &Job) -> Result<(
     let cap = |i| unsafe { GetDeviceCaps(Some(hdc), i) };
     let (width, height, dpi) = (cap(HORZRES), cap(VERTRES), cap(LOGPIXELSX).max(72));
     let (cols, rows) = grid(job.per_sheet);
+    // the sheet itself is landscape for 2 and 6 per sheet (see print_pdf), so the grid transposes
+    let (cols, rows) = if matches!(job.per_sheet, 2 | 6) { (rows, cols) } else { (cols, rows) };
     let (cols, rows) = (cols as i32, rows as i32);
     let (cell_w, cell_h) = (width / cols, height / rows);
     // rendering at the printer's full resolution would need hundreds of MB per page
@@ -686,6 +693,12 @@ fn prints_to_microsoft_print_to_pdf() {
     }
     // 4 pages, 2 per sheet side
     assert_eq!(page_count(&out), Some(2));
+    // 2 per sheet prints the sheet sideways, like CUPS, so pages use the full cell
+    let doc = lopdf::Document::load(&out).unwrap();
+    let pages = doc.get_pages();
+    let (&_first_num, &page_id) = pages.iter().next().unwrap();
+    let [x0, y0, x1, y1] = crate::page_box(&doc, page_id).unwrap();
+    assert!(x1 - x0 > y1 - y0, "expected a landscape sheet for 2-up, got {}x{}", x1 - x0, y1 - y0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

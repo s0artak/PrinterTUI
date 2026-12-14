@@ -51,7 +51,6 @@ Known limits:
 - Wine can start the exe but its console garbles full-screen apps, and it cannot run PowerShell,
   so neither is a stand-in for Windows.
 - Flags in the language menu show as letters on Windows (no flag emoji in Windows' fonts).
-- Pages per sheet are laid out in a grid without rotating them the way CUPS does.
 - OCR uses the Windows user's language only, not several at once like tesseract.
 - The exe is unsigned: SmartScreen warns on first run until it is signed or well known.
 - The installer needs a release that has the Windows exe (a new tag after merging).
