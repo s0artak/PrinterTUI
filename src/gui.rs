@@ -15,7 +15,7 @@ use egui::{
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use eframe::{egui_wgpu, wgpu};
 use printertui::*;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const RECENT: usize = 5;
@@ -5810,7 +5810,10 @@ mod tests {
             app.switch_tab(tab);
             assert!(!app.chat().contains("Enter"));
             assert!(!app.chat().contains("~/.config"));
-            assert!(!app.chat().contains("i "));
+            // the TUI's "i to type a path" hints, in any language ("mi idioma" is fine)
+            for hint in [t().save_as_chat, t().folder_chat] {
+                assert!(!app.chat().contains(hint[first_sentence(hint).len()..].trim()));
+            }
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 app.render_ui(ctx);
             });

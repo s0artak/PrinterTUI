@@ -2189,6 +2189,7 @@ pub const ID: Texts = Texts {
     win_hints: ["jendela berkas ditutup", "pemindai USB perlu driver Windows-nya", "Windows akan meminta izinmu"],
 };
 
+#[allow(dead_code)]
 pub struct Extra {
     pub demo_banner: &'static str,
     pub demo_printer: &'static str,

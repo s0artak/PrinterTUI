@@ -1679,6 +1679,13 @@ fn prepare_duplex_manages_odd_batches() {
 
 #[test]
 fn concurrent_preview_and_print_prep_never_collide() {
+    // one tool at a time, as stop_all's test kills them; the previews need pdftoppm on Linux
+    #[cfg(unix)]
+    let _one = unix::SPAWNS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "linux")]
+    if run("pdftoppm", &["-v"]).is_err() {
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("printertui-conc-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
