@@ -45,7 +45,7 @@ pub fn doctor_scan() -> crate::DoctorScan {
         return (prob, Vec::new(), Vec::new(), Vec::new());
     }
     let configured = run("lpstat", &["-v"]).unwrap_or_default();
-    let raw = run("lpinfo", &["-v"]).unwrap_or_default();
+    let raw = run(lpinfo(), &["-v"]).unwrap_or_default();
     let (mut usb, mut net_ipp, mut net_legacy) = (Vec::new(), Vec::new(), Vec::new());
     for uri in raw.lines().filter_map(|l| l.split_whitespace().nth(1)) {
         if !uri.contains("://") || configured.contains(uri) {
@@ -305,9 +305,14 @@ pub fn cancel_job(id: &str) -> Result<(), String> {
     run("cancel", &[id]).map(drop)
 }
 
+/// lpinfo; Debian and Ubuntu keep it in /usr/sbin, outside a normal user's PATH.
+fn lpinfo() -> &'static str {
+    if std::path::Path::new("/usr/sbin/lpinfo").exists() { "/usr/sbin/lpinfo" } else { "lpinfo" }
+}
+
 /// Network printers found by `lpinfo -v`, as (queue name, IPP uri) ready for `lpadmin -m everywhere`.
 pub fn discover() -> Vec<(String, String)> {
-    let mut found: Vec<(String, String)> = run("lpinfo", &["-v"])
+    let mut found: Vec<(String, String)> = run(lpinfo(), &["-v"])
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.split_whitespace().nth(1))
