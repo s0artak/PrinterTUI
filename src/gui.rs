@@ -15,7 +15,9 @@ use egui::{
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use eframe::{egui_wgpu, wgpu};
 use printertui::*;
-use std::sync::{Arc, mpsc};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const RECENT: usize = 5;

@@ -4,7 +4,7 @@ mod i18n;
 mod pet;
 mod sound;
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 mod gui;
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]

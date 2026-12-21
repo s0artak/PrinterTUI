@@ -2948,6 +2948,7 @@ name = "printertui"
 version = "0.5.0"
 dependencies = [
  "eframe",
+ "egui",
  "embed-resource",
  "image",
  "lopdf",

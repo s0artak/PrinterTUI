@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Auto, Dark, Light; the names the settings file uses.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub const THEME_NAMES: [&str; 3] = ["auto", "dark", "light"];
 
 #[cfg(target_os = "linux")]
