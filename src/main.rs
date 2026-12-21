@@ -63,7 +63,6 @@ const FOLDER: usize = 5;
 const GRAPHICS_PREFS: [&str; 4] = ["auto", "kitty", "sixel", "blocks"];
 const DUMMY_QUEUE: &str = "printertui-demo";
 const DUMMY_SCANNER: &str = "dummy";
-const HIT_AND_RUN_WAIT: Duration = Duration::from_secs(20);
 const FILE: usize = 1;
 const PAGES: usize = 5;
 const SCALE: usize = 9;
@@ -508,17 +507,10 @@ fn print_now(app: &mut App) -> Result<String, String> {
             if back.is_empty() {
                 continue;
             }
-            if let Some(jid) = job_id(&front_id) {
-                loop {
-                    let (state, _) = job_progress(jid);
-                    if state == 9 {
-                        break;
-                    }
-                    if state >= 7 {
-                        return Err(t().back_cancelled.into());
-                    }
-                    std::thread::sleep(Duration::from_secs(1));
-                }
+            if let Some(jid) = job_id(&front_id)
+                && !wait_for_job(jid)
+            {
+                return Err(t().back_cancelled.into());
             }
             std::thread::sleep(HIT_AND_RUN_WAIT);
             out.push(submit(&app.job(&pdf, Some(join(&back)), app.reverse_back, true))?);

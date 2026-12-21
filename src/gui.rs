@@ -163,6 +163,7 @@ usage: printertui [file...]          open, with these files loaded
        printertui --dummy [file...]   open with a simulated printer & scanner
        printertui --scan             open on the Scan tab
        printertui --print [file...]  print with the saved settings and exit
+       printertui --hit-and-run      start in Hit & Run duplex mode (20s wait)
        printertui --version
        printertui --help
 
@@ -186,6 +187,7 @@ pub fn main() -> eframe::Result {
         return Ok(());
     }
     let dummy = args.iter().any(|a| a == "--dummy");
+    let hit_and_run = args.iter().any(|a| a == "--hit-and-run");
     if args.iter().any(|a| a == "--print") && !dummy {
         attach_parent_console();
         let files: Vec<String> = args
@@ -194,6 +196,9 @@ pub fn main() -> eframe::Result {
             .map(|f| expand_home(f))
             .collect();
         let mut app = GuiApp::new_state(false, files.join("; "), false);
+        if hit_and_run {
+            app.set_sides(2);
+        }
         match app.print_now_headless() {
             Ok(out) => {
                 println!("{out}");
@@ -212,11 +217,11 @@ pub fn main() -> eframe::Result {
         .cloned()
         .collect::<Vec<_>>()
         .join("; ");
-    run(scan, file, dummy)
+    run(scan, file, dummy, hit_and_run)
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-fn run(scan: bool, file: String, dummy: bool) -> eframe::Result {
+fn run(scan: bool, file: String, dummy: bool, hit_and_run: bool) -> eframe::Result {
     let (icon_w, icon_h, icon_rgba) = pet::icon_rgba();
     let icon = egui::IconData {
         rgba: icon_rgba,
@@ -262,6 +267,9 @@ fn run(scan: bool, file: String, dummy: bool) -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = GuiApp::new_state(scan, file, dummy);
+            if hit_and_run {
+                app.set_sides(2);
+            }
             let need_intl = needs_intl_fonts(t().code) || app.tab == Tab::Settings;
             setup_fonts(&cc.egui_ctx, need_intl);
             app.intl_fonts_loaded = need_intl;
@@ -546,15 +554,23 @@ enum Modal {
         found: Vec<(String, String)>,
         address: String,
     },
-    Flip {
-        job: Option<String>,
-        steps: String,
-        back: (Job, usize),
-        files: Vec<String>,
-        next: usize,
-        use_range: bool,
-    },
+    /// The manual double-sided dialog: the stack is out, flip it (the print is `GuiApp::flip`).
+    Flip,
     Doctor(String),
+}
+
+/// A manual double-sided print waiting for its back side. It is kept apart from the dialogs,
+/// so opening the queue or the doctor while the fronts print does not lose it.
+struct Flip {
+    /// The front job still printing; None once the stack is out and can be flipped.
+    job: Option<String>,
+    steps: String,
+    back: (Job, usize),
+    files: Vec<String>,
+    next: usize,
+    use_range: bool,
+    /// Hit & Run: when the back side prints by itself.
+    auto_at: Option<Instant>,
 }
 
 struct GuiApp {
@@ -576,6 +592,8 @@ struct GuiApp {
     recent: Vec<String>,
     color: bool,
     duplex: bool,
+    /// Double-sided without the Enter: the back side prints by itself after HIT_AND_RUN_WAIT.
+    hit_and_run: bool,
     reverse_back: bool,
     reverse: bool,
     pages: String,
@@ -620,6 +638,7 @@ struct GuiApp {
     act: Act,
     printing: Vec<(String, u32, u32)>,
     modal: Modal,
+    flip: Option<Flip>,
     intl_fonts_loaded: bool,
     text_focused: bool,
 }
@@ -922,6 +941,11 @@ struct BatchOpts {
     dummy: bool,
 }
 
+/// The index of 100% in SCALES.
+fn full_scale() -> usize {
+    SCALES.iter().position(|s| *s == 100).unwrap_or(0)
+}
+
 enum PreparedPrint {
     DummyDuplex(Vec<String>),
     DummyDuplexNoRange(Vec<String>),
@@ -930,7 +954,7 @@ enum PreparedPrint {
     },
     Flip {
         front_jobs: Vec<(Job, usize, String)>,
-        modal: Modal,
+        flip: Box<Flip>,
         wait_msg: String,
     },
     Done {
@@ -1022,14 +1046,15 @@ fn prepare_duplex_step_bg(
         };
         return Ok(PreparedPrint::Flip {
             front_jobs: std::mem::take(front_jobs),
-            modal: Modal::Flip {
+            flip: Box::new(Flip {
                 job,
                 steps,
                 back: (back_job, back.len()),
                 files,
                 next: i,
                 use_range: opts.use_range,
-            },
+                auto_at: None,
+            }),
             wait_msg,
         });
     }
@@ -1106,13 +1131,14 @@ impl GuiApp {
             recent: Vec::new(),
             color: false,
             duplex: false,
+            hit_and_run: false,
             reverse_back: false,
             reverse: false,
             pages: String::new(),
             paper: default_paper(),
             copies: 1,
             per_sheet: 0,
-            scale: SCALES.iter().position(|s| *s == 100).unwrap_or(4),
+            scale: full_scale(),
             quality: 1,
             tab: if scan { Tab::Scan } else { Tab::Print },
             theme: 0,
@@ -1150,6 +1176,7 @@ impl GuiApp {
             act: Act::Idle,
             printing: Vec::new(),
             modal: Modal::None,
+            flip: None,
             intl_fonts_loaded: false,
             text_focused: false,
         };
@@ -1239,7 +1266,14 @@ impl GuiApp {
                     .unwrap_or(self.printer);
             }
             "color" => self.color = b.unwrap_or(self.color),
-            "duplex" => self.duplex = b.unwrap_or(self.duplex),
+            "duplex" => {
+                self.duplex = b.unwrap_or(self.duplex);
+                self.hit_and_run &= self.duplex;
+            }
+            "hit_and_run" => {
+                self.hit_and_run = b.unwrap_or(self.hit_and_run);
+                self.duplex |= self.hit_and_run;
+            }
             "reverse_back" => self.reverse_back = b.unwrap_or(self.reverse_back),
             "reverse" => self.reverse = b.unwrap_or(self.reverse),
             "paper" => {
@@ -1348,7 +1382,7 @@ impl GuiApp {
 
     fn config_text(&self) -> String {
         let mut text = format!(
-            "printer={}\ncolor={}\nduplex={}\nreverse_back={}\nreverse={}\npaper={}\ncopies={}\nper_sheet={}\nscale={}\nquality={}\n\
+            "printer={}\ncolor={}\nduplex={}\nhit_and_run={}\nreverse_back={}\nreverse={}\npaper={}\ncopies={}\nper_sheet={}\nscale={}\nquality={}\n\
              scanner={}\nscan_source={}\nscan_mode={}\nscan_dpi={}\nscan_format={}\n\
              lang={}\ntheme={}\nvolume={}\nmascot={}\ngraphics={}\nscan_folder={}\n",
             self.printers
@@ -1356,6 +1390,7 @@ impl GuiApp {
                 .map_or(self.printer_pref.as_str(), String::as_str),
             self.color,
             self.duplex,
+            self.hit_and_run,
             self.reverse_back,
             self.reverse,
             PAPERS[self.paper],
@@ -1425,8 +1460,23 @@ impl GuiApp {
             .map(|(_, s)| s)
     }
 
+    /// Sides as 0 one side, 1 double-sided, 2 Hit & Run.
+    fn sides(&self) -> usize {
+        usize::from(self.duplex) + usize::from(self.duplex && self.hit_and_run)
+    }
+
+    fn set_sides(&mut self, i: usize) {
+        (self.duplex, self.hit_and_run) = (i > 0, i == 2);
+    }
+
+    /// The fronts are out and the stack waits to be flipped.
+    fn flip_ready(&self) -> bool {
+        self.flip.as_ref().is_some_and(|f| f.job.is_none())
+    }
+
     fn auto_duplex(&self) -> bool {
         !self.dummy
+            && !self.hit_and_run
             && self.duplex
             && self.duplex_caps.get(self.printer).copied().unwrap_or(false)
     }
@@ -1566,6 +1616,7 @@ impl GuiApp {
                 }
                 R_COLOR if self.color => t().colors.into(),
                 R_COLOR => t().grayscale_chat.into(),
+                R_SIDES if self.duplex && self.hit_and_run => extra().hit_and_run_chat.into(),
                 R_SIDES if self.duplex => t().duplex_chat.into(),
                 R_SIDES => t().one_side.into(),
                 R_ORDER if !self.duplex => t().order_chat.into(),
@@ -1658,13 +1709,40 @@ impl GuiApp {
         let files = self.files()?;
         let (scale, paper) = (SCALES[self.scale], PAPERS[self.paper]);
         let auto = self.auto_duplex();
-        if self.duplex && !auto {
+        if self.duplex && !auto && !self.hit_and_run {
             return Err("Manual double-sided needs the app: open PrinterTUI and print there.".into());
         }
         let pdfs: Vec<String> = files
             .iter()
             .map(|f| printable(f, scale, paper))
             .collect::<Result<_, _>>()?;
+        if self.duplex && !auto {
+            // Hit & Run: the fronts, time to flip the stack, the backs; every range is checked first
+            let per_sheet = PER_SHEET[self.per_sheet] as usize;
+            let mut prepared = Vec::with_capacity(pdfs.len());
+            for pdf in pdfs {
+                let total = page_count(&pdf).ok_or(t().unreadable_pdf)?;
+                let pages = parse_ranges(&self.pages, total)?;
+                prepared.push((total, pages, pdf));
+            }
+            let mut out = Vec::new();
+            for (total, pages, pdf) in prepared {
+                let (pdf, front, back) = prepare_duplex(&pdf, total, &pages, per_sheet)?;
+                let front_id = submit(&self.job(&pdf, Some(join(&front)), false, true))?;
+                out.push(front_id.clone());
+                if back.is_empty() {
+                    continue;
+                }
+                if let Some(jid) = job_id(&front_id)
+                    && !wait_for_job(jid)
+                {
+                    return Err(t().back_cancelled.into());
+                }
+                std::thread::sleep(HIT_AND_RUN_WAIT);
+                out.push(submit(&self.job(&pdf, Some(join(&back)), self.reverse_back, true))?);
+            }
+            return Ok(out.join("\n"));
+        }
         let template = self.job("", None, false, true);
         let jobs = build_batch_jobs(&template, pdfs, &self.pages, self.reverse, auto, true)?;
         let mut out = Vec::new();
@@ -1750,13 +1828,13 @@ impl GuiApp {
             }
             PreparedPrint::Flip {
                 front_jobs,
-                modal,
+                flip,
                 wait_msg,
             } => {
                 for (job, n, out) in front_jobs {
                     self.follow(&out, &job, n);
                 }
-                self.modal = modal;
+                self.flip = Some(*flip);
                 Ok(wait_msg)
             }
             PreparedPrint::Done { front_jobs, msg } => {
@@ -1769,7 +1847,7 @@ impl GuiApp {
     }
 
     fn try_print(&mut self) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.flip.is_some() {
             return;
         }
         let files = match self.files() {
@@ -1810,7 +1888,7 @@ impl GuiApp {
         mut done: String,
         use_range: bool,
     ) -> Result<String, String> {
-        self.modal = Modal::None;
+        self.close_flip();
         while let Some(file) = files.get(i) {
             i += 1;
             let head = if files.len() > 1 {
@@ -1839,30 +1917,55 @@ impl GuiApp {
                 self.job(&pdf, Some(join(&back)), self.reverse_back, true),
                 back.len(),
             );
-            self.modal = Modal::Flip {
+            self.flip = Some(Flip {
                 job,
                 steps,
                 back,
                 files,
                 next: i,
                 use_range,
-            };
+                auto_at: None,
+            });
             return Ok(wait);
         }
         Ok(done.trim_end().to_string())
     }
 
+    /// Closes the flip dialog and forgets the pending back side.
+    fn close_flip(&mut self) {
+        self.flip = None;
+        if matches!(self.modal, Modal::Flip) {
+            self.modal = Modal::None;
+        }
+    }
+
+    /// The fronts are out: show the flip steps, and with Hit & Run start the countdown.
+    fn flip_front_done(&mut self) {
+        if let Some(flip) = &mut self.flip {
+            flip.job = None;
+            self.status = std::mem::take(&mut flip.steps);
+            flip.auto_at = self.hit_and_run.then(|| Instant::now() + HIT_AND_RUN_WAIT);
+        }
+    }
+
+    /// The fronts were cancelled (or failed): there is no stack to flip.
+    fn flip_front_cancelled(&mut self) {
+        self.close_flip();
+        self.status = t().back_cancelled.into();
+    }
+
     fn back_side(&mut self) -> Result<String, String> {
-        let Modal::Flip {
+        let Some(Flip {
             back,
             files,
             next,
             use_range,
             ..
-        } = std::mem::replace(&mut self.modal, Modal::None)
+        }) = self.flip.take()
         else {
             return Ok(String::new());
         };
+        self.close_flip();
         let id = self.send(&back.0, back.1)?;
         self.duplex_batch(
             files,
@@ -1881,16 +1984,17 @@ impl GuiApp {
         if self.busy.is_some() {
             return;
         }
-        let Modal::Flip {
+        let Some(Flip {
             back,
             files,
             next,
             use_range,
             ..
-        } = std::mem::replace(&mut self.modal, Modal::None)
+        }) = self.flip.take()
         else {
             return;
         };
+        self.close_flip();
         let template = self.job("", None, false, true);
         let opts = BatchOpts {
             pages_spec: self.pages.clone(),
@@ -1935,7 +2039,7 @@ impl GuiApp {
             };
             if ok {
                 self.checked = Instant::now() - Duration::from_secs(20);
-                if !matches!(self.modal, Modal::Flip { .. }) && !self.status.starts_with(t().error) {
+                if self.flip.is_none() && !self.status.starts_with(t().error) {
                     self.status = if self.dummy {
                         extra().demo_done.into()
                     } else {
@@ -2457,6 +2561,11 @@ impl GuiApp {
     }
 
     fn poll_background(&mut self) {
+        if self.flip.as_ref().is_some_and(|f| {
+            f.job.is_none() && f.auto_at.is_some_and(|at| Instant::now() >= at)
+        }) {
+            self.submit_back_side();
+        }
         if let Some(done) = self.loading.as_ref().and_then(finished) {
             self.loading = None;
             done(self);
@@ -2581,13 +2690,17 @@ impl GuiApp {
         if self.last_poll.elapsed() >= Duration::from_secs(1) {
             self.last_poll = Instant::now();
             if self.dummy {
-                if let Modal::Flip { job, steps, .. } = &mut self.modal
-                    && job
-                        .as_deref()
-                        .is_some_and(|id| !dummy_job_active(&self.dummy_jobs, id))
-                {
-                    *job = None;
-                    self.status = std::mem::take(steps);
+                let front_out = self
+                    .flip
+                    .as_ref()
+                    .and_then(|f| f.job.clone())
+                    .filter(|id| !dummy_job_active(&self.dummy_jobs, id));
+                if let Some(id) = front_out {
+                    if self.dummy_jobs.iter().any(|j| j.id == id && j.cancelled) {
+                        self.flip_front_cancelled();
+                    } else {
+                        self.flip_front_done();
+                    }
                 }
                 if let Modal::Queue(jobs) = &mut self.modal {
                     *jobs = dummy_queue(&self.dummy_jobs);
@@ -2606,15 +2719,11 @@ impl GuiApp {
                     self.apply_job_states(states);
                 }
             } else if self.polling.is_none() {
-                let flip_id = match &self.modal {
-                    Modal::Flip { job: Some(id), .. } => Some(id.clone()),
-                    _ => None,
-                };
+                let flip_id = self.flip.as_ref().and_then(|f| f.job.clone());
                 let want_queue = matches!(self.modal, Modal::Queue(_));
                 let ids: Vec<String> = self.printing.iter().map(|(id, ..)| id.clone()).collect();
                 if flip_id.is_some() || want_queue || !ids.is_empty() {
                     self.polling = Some(task(move || {
-                        let flip_done = flip_id.as_deref().is_some_and(|id| !job_active(id));
                         let q = want_queue.then(queue);
                         let states: Vec<(String, (i32, u32))> = ids
                             .into_iter()
@@ -2623,12 +2732,22 @@ impl GuiApp {
                                 (id, p)
                             })
                             .collect();
+                        // the front job's IPP state: 9 printed, 7 or 8 cancelled or aborted
+                        let flip_state = flip_id.as_deref().map(|id| {
+                            states.iter().find(|(sid, _)| sid == id).map_or_else(
+                                || if job_active(id) { 5 } else { 9 },
+                                |(_, (state, _))| *state,
+                            )
+                        });
                         Box::new(move |app: &mut GuiApp| {
-                            if flip_done
-                                && let Modal::Flip { job, steps, .. } = &mut app.modal
+                            if let Some(state) = flip_state
+                                && app.flip.as_ref().is_some_and(|f| f.job.is_some())
                             {
-                                *job = None;
-                                app.status = std::mem::take(steps);
+                                if state == 9 {
+                                    app.flip_front_done();
+                                } else if state >= 7 {
+                                    app.flip_front_cancelled();
+                                }
                             }
                             if let (Some(q), Modal::Queue(jobs)) = (q, &mut app.modal) {
                                 *jobs = q;
@@ -2667,14 +2786,11 @@ impl GuiApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let typing = self.text_focused;
-        let modal_open = !matches!(
-            self.modal,
-            Modal::None | Modal::Flip { job: Some(_), .. }
-        );
+        let modal_open = !matches!(self.modal, Modal::None);
         if modal_open {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-                if matches!(self.modal, Modal::Flip { .. }) {
-                    self.status = t().back_cancelled.into();
+                if matches!(self.modal, Modal::Flip) {
+                    self.flip_front_cancelled();
                 }
                 self.modal = Modal::None;
             }
@@ -2845,7 +2961,8 @@ impl GuiApp {
             || !self.printing.is_empty()
             || !self.act.done()
             || self.hop_row.is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(320))
-            || matches!(self.modal, Modal::Flip { .. } | Modal::Queue(_));
+            || self.flip.is_some()
+            || matches!(self.modal, Modal::Queue(_));
         if animating {
             ctx.request_repaint_after(Duration::from_millis(65));
         } else if self.mascot {
@@ -3432,9 +3549,9 @@ impl GuiApp {
 
         // 3: Sides
         self.form_row(ui, p, R_SIDES, t.labels[R_SIDES], |app, ui, hop| {
-            let mut idx = usize::from(app.duplex);
-            if segmented(ui, p, &mut idx, &[t.single_sided, t.double_sided], hop) {
-                app.duplex = idx == 1;
+            let mut idx = app.sides();
+            if segmented(ui, p, &mut idx, &[t.single_sided, t.double_sided, extra().hit_and_run], hop) {
+                app.set_sides(idx);
                 app.hop(R_SIDES);
             }
             if app.auto_duplex() {
@@ -3580,7 +3697,7 @@ impl GuiApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let busy = self.busy.is_some();
-            let print_resp = primary_btn(ui, p, t.btn_print, !busy);
+            let print_resp = primary_btn(ui, p, t.btn_print, !busy && self.flip.is_none());
             if print_resp.hovered() {
                 self.focused_row = R_PRINT;
             }
@@ -3930,8 +4047,7 @@ impl GuiApp {
                 None,
             ),
             None if self.editing.is_some() => (format!("{}…", t().editing_page), Work::Busy, None),
-            None if !self.printing.is_empty()
-                && !matches!(self.modal, Modal::Flip { job: None, .. }) =>
+            None if !self.printing.is_empty() && !self.flip_ready() =>
             {
                 let (done, total) = self
                     .printing
@@ -3943,7 +4059,7 @@ impl GuiApp {
                     &[("i", &(done + 1).min(total)), ("n", &total)],
                 );
                 let mut extra_lines = Vec::new();
-                if !self.status.is_empty() && !matches!(self.modal, Modal::Flip { job: None, .. }) {
+                if !self.status.is_empty() && !self.flip_ready() {
                     extra_lines.push(self.status.clone());
                 }
                 if let Some(c) = self.complaint() {
@@ -3973,12 +4089,10 @@ impl GuiApp {
             {
                 (format!("{}…", t().drawing_preview), Work::Busy, None)
             }
-            None if matches!(self.modal, Modal::Flip { job: Some(_), .. }) => {
+            None if self.flip.as_ref().is_some_and(|f| f.job.is_some()) => {
                 (self.status.clone(), Work::None, None)
             }
-            None if matches!(self.modal, Modal::Flip { job: None, .. }) => {
-                (t().flip_time.into(), Work::None, None)
-            }
+            None if self.flip_ready() => (t().flip_time.into(), Work::None, None),
             None if self.status.is_empty() => {
                 (self.complaint().unwrap_or_else(|| self.chat()), Work::None, None)
             }
@@ -4311,8 +4425,9 @@ impl GuiApp {
                         self.hop(R_SCALE);
                     }
                     let scale_lbl = format!("{}%", SCALES[self.scale]);
-                    if toggle_pill(ui, p, &scale_lbl, self.scale != 2, 22.0).clicked() {
-                        self.scale = 2;
+                    let full = full_scale();
+                    if toggle_pill(ui, p, &scale_lbl, self.scale != full, 22.0).clicked() {
+                        self.scale = full;
                         self.hop(R_SCALE);
                     }
                     if stepper_arrow(ui, p, "−", self.scale > 0).clicked() {
@@ -4813,16 +4928,16 @@ impl GuiApp {
                             c
                         });
                         changed |= draw_row(ui, t.labels[R_SIDES], &mut |ui| {
-                            let mut idx = usize::from(self.duplex);
+                            let mut idx = self.sides();
                             let c = segmented(
                                 ui,
                                 p,
                                 &mut idx,
-                                &[t.single_sided, t.double_sided],
+                                &[t.single_sided, t.double_sided, extra().hit_and_run],
                                 false,
                             );
                             if c {
-                                self.duplex = idx == 1;
+                                self.set_sides(idx);
                             }
                             c
                         });
@@ -4949,7 +5064,11 @@ impl GuiApp {
     }
 
     fn draw_modal(&mut self, ctx: &egui::Context, p: Palette) {
-        if matches!(self.modal, Modal::None | Modal::Flip { job: Some(_), .. }) {
+        // the stack is out: the flip dialog shows once no other dialog is open
+        if matches!(self.modal, Modal::None) && self.flip_ready() {
+            self.modal = Modal::Flip;
+        }
+        if matches!(self.modal, Modal::None) {
             return;
         }
         // Dimmed backdrop
@@ -4978,7 +5097,7 @@ impl GuiApp {
             }
             Modal::Queue(_) => gui_title(t().queue_title),
             Modal::AddPrinter { .. } => gui_title(t().add_title),
-            Modal::Flip { .. } => gui_title(t().duplex_title),
+            Modal::Flip => gui_title(t().duplex_title),
             Modal::Doctor(_) => gui_title(extra().doctor_title),
             Modal::None => String::new(),
         };
@@ -4992,9 +5111,13 @@ impl GuiApp {
         let mut open_add_from_doctor = false;
         let tick = self.started.elapsed().as_millis() as usize;
         let status_snapshot = self.status.clone();
+        let countdown = self.flip.as_ref().and_then(|f| f.auto_at).map(|at| {
+            let secs = at.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u64;
+            format!("{} · {}", extra().hit_and_run, fill(extra().hit_and_run_wait, &[("s", &secs)]))
+        });
 
         let modal_w = match &self.modal {
-            Modal::Flip { .. } => 600.0,
+            Modal::Flip => 600.0,
             Modal::Queue(_) | Modal::AddPrinter { .. } | Modal::Doctor(_) => 540.0,
             Modal::Pages(_) => 440.0,
             Modal::None => 400.0,
@@ -5206,7 +5329,7 @@ impl GuiApp {
                         }
                     });
                 }
-                Modal::Flip { .. } => {
+                Modal::Flip => {
                     // Exact soul of PrinterTUI manual duplex: instructions on the left,
                     // live 15-frame animated pixel-art sheet flip on the right!
                     let clean_flip = gui_clean(&status_snapshot);
@@ -5216,6 +5339,10 @@ impl GuiApp {
                             Layout::top_down(Align::LEFT),
                             |ui| {
                                 ui.label(RichText::new(clean_flip).color(p.text).size(13.5));
+                                if let Some(c) = &countdown {
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new(c).color(p.accent).strong().size(13.5));
+                                }
                             },
                         );
                         ui.add_space(12.0);
@@ -5321,8 +5448,8 @@ impl GuiApp {
             });
 
         if close {
-            if matches!(self.modal, Modal::Flip { .. }) {
-                self.status = t().back_cancelled.into();
+            if matches!(self.modal, Modal::Flip) {
+                self.flip_front_cancelled();
             }
             self.modal = Modal::None;
         }
@@ -5747,14 +5874,77 @@ mod tests {
         assert!(res.is_ok());
         assert_eq!(app.dummy_jobs.len(), 1);
         assert_eq!(app.dummy_jobs[0].sides, 2);
-        let (back_job, back_pages) = match &app.modal {
-            Modal::Flip { back, .. } => (back.0.clone(), back.1),
-            _ => panic!("Expected Modal::Flip"),
+        let (back_job, back_pages) = match &app.flip {
+            Some(Flip { back, .. }) => (back.0.clone(), back.1),
+            None => panic!("Expected a pending back side"),
         };
         assert_eq!(back_pages, 2);
         assert_eq!(back_job.pages.as_deref(), Some("2,4"));
         assert!(app.back_side().is_ok());
         assert_eq!(app.dummy_jobs.len(), 2);
+    }
+
+    /// Runs the once-a-second job poll now.
+    fn poll_now(app: &mut GuiApp) {
+        app.last_poll = Instant::now() - Duration::from_secs(2);
+        app.poll_background();
+    }
+
+    fn finish_dummy_jobs(app: &mut GuiApp) {
+        for job in &mut app.dummy_jobs {
+            job.started = Instant::now() - Duration::from_secs(60);
+        }
+    }
+
+    #[test]
+    fn gui_back_side_survives_other_dialogs() {
+        let pdf = "test/fisica_3paginas.pdf";
+        let mut app = GuiApp::new_state(false, String::new(), true);
+        app.duplex = true;
+        app.duplex_batch(vec![pdf.into()], 0, String::new(), true).unwrap();
+        app.open_queue();
+        finish_dummy_jobs(&mut app);
+        poll_now(&mut app);
+        assert!(matches!(app.modal, Modal::Queue(_)));
+        assert!(app.flip_ready());
+        app.modal = Modal::None;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.render_ui(ctx));
+        assert!(matches!(app.modal, Modal::Flip));
+        let sent = app.dummy_next_job;
+        assert!(app.back_side().is_ok());
+        assert_eq!(app.dummy_next_job, sent + 1);
+        assert!(app.flip.is_none());
+    }
+
+    #[test]
+    fn gui_cancelled_fronts_do_not_ask_to_flip() {
+        let pdf = "test/fisica_3paginas.pdf";
+        let mut app = GuiApp::new_state(false, String::new(), true);
+        app.duplex = true;
+        app.duplex_batch(vec![pdf.into()], 0, String::new(), true).unwrap();
+        app.dummy_jobs[0].cancelled = true;
+        poll_now(&mut app);
+        assert!(app.flip.is_none());
+        assert_eq!(app.status, t().back_cancelled);
+    }
+
+    #[test]
+    fn gui_hit_and_run_prints_the_back_by_itself() {
+        let pdf = "test/fisica_3paginas.pdf";
+        let mut app = GuiApp::new_state(false, String::new(), true);
+        app.set_sides(2);
+        assert!(app.duplex && app.hit_and_run && !app.auto_duplex());
+        app.duplex_batch(vec![pdf.into()], 0, String::new(), true).unwrap();
+        finish_dummy_jobs(&mut app);
+        poll_now(&mut app);
+        let at = app.flip.as_ref().and_then(|f| f.auto_at).expect("countdown");
+        assert!(at > Instant::now() + HIT_AND_RUN_WAIT - Duration::from_secs(5));
+        let sent = app.dummy_next_job;
+        app.flip.as_mut().unwrap().auto_at = Some(Instant::now());
+        poll_now(&mut app);
+        assert_eq!(app.dummy_next_job, sent + 1);
+        assert!(app.flip.is_none());
     }
 
     #[test]

@@ -38,6 +38,19 @@ pub const PER_SHEET: [u32; 6] = [1, 2, 4, 6, 9, 16];
 pub const SCALES: [u32; 9] = [25, 50, 75, 90, 100, 110, 125, 150, 200];
 /// Print quality; IPP's `print-quality` is 3 + the index (3 draft, 4 normal, 5 high).
 pub const QUALITIES: [&str; 3] = ["draft", "normal", "high"];
+/// Hit & Run: how long the stack has to be flipped before the back side prints by itself.
+pub const HIT_AND_RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Waits until a job is out of the printer: true when it printed, false when it was cancelled.
+pub fn wait_for_job(id: &str) -> bool {
+    loop {
+        match job_progress(id).0 {
+            9 => return true,
+            s if s >= 7 => return false,
+            _ => std::thread::sleep(std::time::Duration::from_secs(1)),
+        }
+    }
+}
 
 fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     let ctype = std::env::var_os("LC_ALL").or_else(|| std::env::var_os("LC_CTYPE")).or_else(|| std::env::var_os("LANG"));
