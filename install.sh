@@ -9,6 +9,7 @@
 set -eu
 
 REPO=s0artak/PrinterTUI
+APP=/Applications/PrinterTUI.app
 preview=${PRINTERTUI_PREVIEW:-}
 esc=$(printf '\033')
 cr=$(printf '\r')
@@ -727,6 +728,7 @@ do_uninstall() {
     for bin in $(bins); do
         run rm -f "$bin" 2>/dev/null || as_root rm -f "$bin"
     done
+    if [ -e "$APP" ]; then run rm -rf "$APP" 2>/dev/null || as_root rm -rf "$APP"; fi
     say "$T_rm_cfg"
     run rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/printertui" "${XDG_CACHE_HOME:-$HOME/.cache}/printertui" "${TMPDIR:-/tmp}/printertui" "${TMPDIR:-/tmp}/printertui-scan" "${TMPDIR:-/tmp}/printertui-sounds"
     # installed from source by an earlier run
@@ -869,9 +871,9 @@ do_install() {
     esac
 
     tmp=$(mktemp)
-    asset=printertui
-    [ "$os" != macos ] || asset=printegui
-    url="https://github.com/$REPO/releases/latest/download/$asset-$os-$arch"
+    url="https://github.com/$REPO/releases/latest/download/printertui-$os-$arch"
+    # macOS gets the app, for Finder and Launchpad
+    [ "$os" != macos ] || url="https://github.com/$REPO/releases/latest/download/printegui-$os-$arch.app.zip"
     say "$T_download ($os $arch)"
     [ -z "$preview" ] || printf '    \033[2m%s curl %s %s.sha256\033[0m\n' "$T_skip" "$url" "$url"
     status=0
@@ -892,14 +894,22 @@ do_install() {
         *) talk "$T_jam" pet 203; die "$T_e_net" ;;
     esac
 
+    if [ "$os" = macos ]; then
+        say "$T_put /Applications"
+        if [ -w /Applications ]; then
+            run rm -rf "$APP" && run ditto -x -k "$tmp" /Applications
+        else
+            as_root rm -rf "$APP" && as_root ditto -x -k "$tmp" /Applications
+        fi
+        # printertui on the PATH is the app's own program (printertui --print works in a terminal)
+        set -- ln -sf "$APP/Contents/MacOS/printertui" "$bin_dir/printertui"
+    else
+        set -- install -m 755 "$tmp" "$bin_dir/printertui"
+    fi
     say "$T_put $bin_dir"
     # Apple silicon Macs may not have /usr/local/bin yet
     [ -d "$bin_dir" ] || as_root mkdir -p "$bin_dir"
-    if [ -w "$bin_dir" ]; then
-        run install -m 755 "$tmp" "$bin_dir/printertui"
-    else
-        as_root install -m 755 "$tmp" "$bin_dir/printertui"
-    fi
+    if [ -w "$bin_dir" ]; then run "$@"; else as_root "$@"; fi
     run rm -f "$HOME/.local/bin/printertui" # older installs, would shadow the new one
 }
 
@@ -920,7 +930,7 @@ installed=
 if [ -n "$preview" ]; then
     if [ "$preview" = installed ]; then installed=1; fi
 else
-    for bin in $(bins); do
+    for bin in $(bins) "$APP"; do
         if [ -e "$bin" ]; then installed=1; fi
     done
 fi

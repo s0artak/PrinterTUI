@@ -337,14 +337,22 @@ fn to_ipp(uri: &str) -> Option<(String, String)> {
     }
 }
 
-/// Interactive: sudo may ask for a password, so the terminal must be in normal mode.
+/// Interactive: sudo may ask for a password, so the terminal must be in normal mode (macOS asks in a dialog).
 pub fn add_printer(name: &str, uri: &str) -> Result<(), String> {
-    let ok = Command::new("sudo")
-        .args(["lpadmin", "-p", name, "-E", "-v", uri, "-m", "everywhere"])
-        .status()
-        .map_err(|e| e.to_string())?
-        .success();
-    if ok { Ok(()) } else { Err(format!("lpadmin failed for {uri}")) }
+    let args = ["lpadmin", "-p", name, "-E", "-v", uri, "-m", "everywhere"];
+    // macOS: the app has no terminal for sudo, so the system asks for the password in its own dialog
+    #[cfg(target_os = "macos")]
+    let status = Command::new("osascript").args(["-e", &admin_script(&args)]).status();
+    #[cfg(not(target_os = "macos"))]
+    let status = Command::new("sudo").args(args).status();
+    if status.map_err(|e| e.to_string())?.success() { Ok(()) } else { Err(format!("lpadmin failed for {uri}")) }
+}
+
+/// AppleScript that runs a command as root after the password dialog, each argument quoted for the shell.
+#[cfg(any(target_os = "macos", test))]
+fn admin_script(args: &[&str]) -> String {
+    let quoted: Vec<String> = args.iter().map(|a| format!("quoted form of \"{}\"", a.replace('\\', "\\\\").replace('"', "\\\""))).collect();
+    format!("do shell script {} with administrator privileges", quoted.join(" & \" \" & "))
 }
 
 /// macOS: the system's file dialog (cancelling it picks nothing).
@@ -964,3 +972,11 @@ fn ocr_pdf_has_text() {
     assert!(text.contains("Hello printer"), "{text}");
 }
 
+#[test]
+fn the_password_dialog_gets_every_argument_quoted() {
+    let script = admin_script(&["lpadmin", "-p", "a\"b\\c"]);
+    assert_eq!(
+        script,
+        r#"do shell script quoted form of "lpadmin" & " " & quoted form of "-p" & " " & quoted form of "a\"b\\c" with administrator privileges"#
+    );
+}

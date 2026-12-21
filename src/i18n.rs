@@ -231,6 +231,8 @@ pub struct Texts {
     pub unix_hints: [&'static str; 3],
     /// Windows: the file dialog, USB scanners, adding a printer.
     pub win_hints: [&'static str; 3],
+    /// macOS: adding a printer (the system's password dialog).
+    pub mac_admin: &'static str,
 }
 
 impl Texts {
@@ -238,7 +240,7 @@ impl Texts {
     pub fn hints(&self) -> [&'static str; 3] {
         match () {
             _ if cfg!(windows) => self.win_hints,
-            _ if cfg!(target_os = "macos") => [self.win_hints[0], self.unix_hints[1], self.unix_hints[2]],
+            _ if cfg!(target_os = "macos") => [self.win_hints[0], self.unix_hints[1], self.mac_admin],
             _ => self.unix_hints,
         }
     }
@@ -468,6 +470,7 @@ pub const EN: Texts = Texts {
     saved_to: "Settings are saved as you change them, in {path}",
     unix_hints: ["install yazi, lf, ranger, nnn or fzf", "for other scanners install SANE", "sudo may ask for your password"],
     win_hints: ["the file dialog was closed", "USB scanners need their Windows driver installed", "Windows will ask you to allow it"],
+    mac_admin: "macOS will ask for your password",
 };
 
 pub const ZH: Texts = Texts {
@@ -659,6 +662,7 @@ pub const ZH: Texts = Texts {
     saved_to: "设置在更改时即保存到 {path}",
     unix_hints: ["请安装 yazi、lf、ranger、nnn 或 fzf", "要使用其他扫描仪，请安装 SANE", "sudo 可能会要求输入密码"],
     win_hints: ["文件对话框已关闭", "USB 扫描仪需要安装其 Windows 驱动", "Windows 会请求你的许可"],
+    mac_admin: "macOS 会要求输入密码",
 };
 
 pub const HI: Texts = Texts {
@@ -850,6 +854,7 @@ pub const HI: Texts = Texts {
     saved_to: "सेटिंग्स बदलते ही यहाँ सहेजी जाती हैं: {path}",
     unix_hints: ["yazi, lf, ranger, nnn या fzf इंस्टॉल करें", "दूसरे स्कैनरों के लिए SANE इंस्टॉल करें", "sudo आपका पासवर्ड माँग सकता है"],
     win_hints: ["फ़ाइल डायलॉग बंद कर दिया गया", "USB स्कैनरों को उनका Windows ड्राइवर चाहिए", "Windows आपसे अनुमति माँगेगा"],
+    mac_admin: "macOS आपका पासवर्ड माँगेगा",
 };
 
 pub const ES: Texts = Texts {
@@ -1041,6 +1046,7 @@ pub const ES: Texts = Texts {
     saved_to: "Los ajustes se guardan al cambiarlos, en {path}",
     unix_hints: ["instala yazi, lf, ranger, nnn o fzf", "para otros escáneres instala SANE", "sudo puede pedirte la contraseña"],
     win_hints: ["se cerró el diálogo de archivos", "los escáneres USB necesitan su driver de Windows", "Windows te pedirá permiso"],
+    mac_admin: "macOS te pedirá la contraseña",
 };
 
 pub const AR: Texts = Texts {
@@ -1232,6 +1238,7 @@ pub const AR: Texts = Texts {
     saved_to: "تُحفظ الإعدادات فور تغييرها في {path}",
     unix_hints: ["ثبّت yazi أو lf أو ranger أو nnn أو fzf", "للماسحات الأخرى ثبّت SANE", "قد يطلب sudo كلمة المرور"],
     win_hints: ["أُغلقت نافذة الملفات", "ماسحات USB تحتاج تعريف Windows الخاص بها", "سيطلب Windows إذنك"],
+    mac_admin: "سيطلب macOS كلمة المرور",
 };
 
 pub const FR: Texts = Texts {
@@ -1423,6 +1430,7 @@ pub const FR: Texts = Texts {
     saved_to: "Les réglages sont enregistrés dès qu'ils changent, dans {path}",
     unix_hints: ["installez yazi, lf, ranger, nnn ou fzf", "pour d'autres scanners installez SANE", "sudo peut demander votre mot de passe"],
     win_hints: ["la fenêtre de fichiers a été fermée", "les scanners USB ont besoin de leur pilote Windows", "Windows vous demandera l'autorisation"],
+    mac_admin: "macOS va demander votre mot de passe",
 };
 
 pub const BN: Texts = Texts {
@@ -1614,6 +1622,7 @@ pub const BN: Texts = Texts {
     saved_to: "সেটিংস বদলালেই এখানে রাখা হয়: {path}",
     unix_hints: ["yazi, lf, ranger, nnn বা fzf ইনস্টল করুন", "অন্য স্ক্যানারের জন্য SANE ইনস্টল করুন", "sudo আপনার পাসওয়ার্ড চাইতে পারে"],
     win_hints: ["ফাইল ডায়ালগ বন্ধ করা হয়েছে", "USB স্ক্যানারের জন্য তার Windows ড্রাইভার লাগে", "Windows আপনার অনুমতি চাইবে"],
+    mac_admin: "macOS আপনার পাসওয়ার্ড চাইবে",
 };
 
 pub const PT: Texts = Texts {
@@ -1805,6 +1814,7 @@ pub const PT: Texts = Texts {
     saved_to: "Os ajustes são salvos quando mudam, em {path}",
     unix_hints: ["instale yazi, lf, ranger, nnn ou fzf", "para outros scanners instale o SANE", "o sudo pode pedir sua senha"],
     win_hints: ["a janela de arquivos foi fechada", "scanners USB precisam do driver do Windows", "o Windows vai pedir sua permissão"],
+    mac_admin: "o macOS vai pedir sua senha",
 };
 
 pub const RU: Texts = Texts {
@@ -1996,6 +2006,7 @@ pub const RU: Texts = Texts {
     saved_to: "Настройки сохраняются сразу, в {path}",
     unix_hints: ["установите yazi, lf, ranger, nnn или fzf", "для других сканеров установите SANE", "sudo может спросить пароль"],
     win_hints: ["окно выбора файла закрыто", "USB-сканерам нужен драйвер Windows", "Windows попросит разрешения"],
+    mac_admin: "macOS спросит пароль",
 };
 
 pub const ID: Texts = Texts {
@@ -2187,6 +2198,7 @@ pub const ID: Texts = Texts {
     saved_to: "Pengaturan disimpan saat diubah, di {path}",
     unix_hints: ["pasang yazi, lf, ranger, nnn atau fzf", "untuk pemindai lain pasang SANE", "sudo mungkin meminta kata sandimu"],
     win_hints: ["jendela berkas ditutup", "pemindai USB perlu driver Windows-nya", "Windows akan meminta izinmu"],
+    mac_admin: "macOS akan meminta kata sandimu",
 };
 
 #[allow(dead_code)]

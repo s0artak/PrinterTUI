@@ -86,12 +86,47 @@ jobs:
       - run: cp target/${{ matrix.target }}/release/printertui${{ matrix.exe }} ${{ matrix.name }}
       # install.sh and install.ps1 refuse a binary that does not match this
       - run: (sha256sum ${{ matrix.name }} || shasum -a 256 ${{ matrix.name }}) > ${{ matrix.name }}.sha256
+      # macOS: the app for Finder and Launchpad, signed ad hoc (install.sh puts it in /Applications)
+      - if: runner.os == 'macOS'
+        run: |
+          app=PrinterTUI.app
+          mkdir -p $app/Contents/MacOS $app/Contents/Resources
+          cp ${{ matrix.name }} $app/Contents/MacOS/printertui
+          cp assets/printertui.icns $app/Contents/Resources/
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          cat > $app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>printertui</string>
+            <key>CFBundleIdentifier</key><string>io.github.s0artak.printertui</string>
+            <key>CFBundleName</key><string>PrinterTUI</string>
+            <key>CFBundleIconFile</key><string>printertui</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+            <key>CFBundleVersion</key><string>$GITHUB_RUN_NUMBER</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSLocalNetworkUsageDescription</key><string>Finds printers and scanners on your network and reads their ink.</string>
+            <key>NSBonjourServices</key><array><string>_ipp._tcp</string><string>_ipps._tcp</string><string>_uscan._tcp</string><string>_uscans._tcp</string></array>
+          </dict></plist>
+          EOF
+          plutil -lint $app/Contents/Info.plist
+          codesign --force --deep -s - $app
+          codesign --verify --deep --strict $app
+          ditto -c -k --keepParent $app ${{ matrix.name }}.app.zip
+          shasum -a 256 ${{ matrix.name }}.app.zip > ${{ matrix.name }}.app.zip.sha256
+          # what install.sh does with it
+          ditto -x -k ${{ matrix.name }}.app.zip unpacked
+          unpacked/$app/Contents/MacOS/printertui --version
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: |
             ${{ matrix.name }}
             ${{ matrix.name }}.sha256
+            ${{ matrix.name }}.app.zip
+            ${{ matrix.name }}.app.zip.sha256
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
