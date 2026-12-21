@@ -334,6 +334,8 @@ fn photo_pdf(file: &str, paper: &str) -> Result<String, String> {
 pub fn printable(file: &str, percent: u32, paper: &str) -> Result<String, String> {
     let pdf = if page_count(file).is_some() {
         file.to_string()
+    } else if lopdf::Document::load(file).is_ok_and(|d| d.is_encrypted()) {
+        return Err(format!("{file}: the PDF needs a password to open. Save a copy without the password and print that."));
     } else if image::ImageReader::open(file).and_then(|r| r.with_guessed_format()).is_ok_and(|r| r.format().is_some()) {
         photo_pdf(file, paper)?
     } else if let Some(jpeg) = photo_to_jpeg(file) {
@@ -1547,6 +1549,15 @@ fn text_files_print_without_libreoffice() {
     assert!(plain_text(&dir.join("a.html").to_string_lossy()).is_none());
     assert!(plain_text(&pdf).is_none());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_pdf_with_a_password_says_so() {
+    // test/locked.pdf: password "secret"
+    let start = std::time::Instant::now();
+    let err = printable("test/locked.pdf", 100, "A4").unwrap_err();
+    assert!(err.contains("password"), "{err}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
 }
 
 #[test]
