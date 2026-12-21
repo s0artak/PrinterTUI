@@ -20,6 +20,20 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// The tests on Linux: no folder dialog (rfd needs the desktop's libraries).
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+mod rfd {
+    pub struct FileDialog;
+    impl FileDialog {
+        pub fn new() -> Self {
+            FileDialog
+        }
+        pub fn pick_folder(self) -> Option<std::path::PathBuf> {
+            None
+        }
+    }
+}
+
 const RECENT: usize = 5;
 const DUMMY_QUEUE: &str = "printertui-demo";
 const DUMMY_SCANNER: &str = "dummy";

@@ -887,9 +887,13 @@ pub(crate) static SPAWNS: Mutex<()> = Mutex::new(());
 #[test]
 fn stop_all_kills_tools_and_their_children() {
     let _one = SPAWNS.lock().unwrap_or_else(|e| e.into_inner());
-    let t = std::thread::spawn(|| run("sh", &["-c", "sleep 30 & wait"]));
+    // a sleep of its own, so one left by another run is not mistaken for it
+    let secs = format!("30.{}", std::process::id());
+    let script = format!("sleep {secs} & wait");
+    let t = std::thread::spawn(move || run("sh", &["-c", &script]));
     // until the shell is running and has started its sleep (slow machines take a while)
-    let sleeping = || !Command::new("pgrep").args(["-f", "^sleep 30$"]).output().unwrap().stdout.is_empty();
+    let pattern = format!("^sleep {secs}$");
+    let sleeping = || !Command::new("pgrep").args(["-f", &pattern]).output().unwrap().stdout.is_empty();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while (crate::CHILDREN.lock().unwrap().is_empty() || !sleeping()) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -898,7 +902,7 @@ fn stop_all_kills_tools_and_their_children() {
     stop_all();
     let _ = t.join();
     assert!(start.elapsed().as_secs() < 5);
-    assert!(Command::new("pgrep").args(["-f", "^sleep 30$"]).output().unwrap().stdout.is_empty());
+    assert!(!sleeping());
 }
 
 #[test]
