@@ -77,9 +77,21 @@ fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Page count of a PDF, None for anything that is not one.
+/// Page count of a PDF, None for anything that is not one. Remembered for each version of the file,
+/// since reading a long PDF takes a while and the preview asks often.
 pub fn page_count(file: &str) -> Option<u32> {
+    type Key = (String, u64, Option<std::time::SystemTime>);
+    static COUNTS: Mutex<Option<std::collections::HashMap<Key, u32>>> = Mutex::new(None);
+    let meta = std::fs::metadata(file).ok()?;
+    let key = (file.to_string(), meta.len(), meta.modified().ok());
+    if let Some(n) = COUNTS.lock().unwrap().as_ref().and_then(|c| c.get(&key)) {
+        return Some(*n);
+    }
     let n = lopdf::Document::load(file).ok()?.get_pages().len() as u32;
+    // what is not a PDF yet (still being written) is read again next time
+    if n > 0 {
+        COUNTS.lock().unwrap().get_or_insert_default().insert(key, n);
+    }
     (n > 0).then_some(n)
 }
 
@@ -1614,6 +1626,20 @@ fn papers_and_photo_paper_come_from_the_printer() {
     assert_eq!(step_to(3, PAPERS.len(), true, |i| state.takes(PAPERS[i])), 5);
     assert_eq!(step_to(5, PAPERS.len(), false, |i| state.takes(PAPERS[i])), 3);
     assert_eq!(step_to(2, QUALITIES.len(), true, |i| unknown.offers(i)), 0);
+}
+
+#[test]
+fn page_counts_follow_the_file() {
+    let dir = std::env::temp_dir().join(format!("printertui-count-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("doc.pdf");
+    let pdf_str = pdf.to_string_lossy();
+    std::fs::copy("test/fisica_3paginas.pdf", &pdf).unwrap();
+    assert_eq!(page_count(&pdf_str), Some(3));
+    assert_eq!(page_count(&pdf_str), Some(3));
+    std::fs::copy("test/one-page.pdf", &pdf).unwrap();
+    assert_eq!(page_count(&pdf_str), Some(1));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
