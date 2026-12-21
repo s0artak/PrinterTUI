@@ -275,7 +275,7 @@ pub fn main() -> std::io::Result<()> {
     }
     // Optional preview testing hook when PRINTERTUI_PRELOAD_SCAN is set
     if app.tab == Tab::Scan && !dummy && std::env::var_os("PRINTERTUI_PRELOAD_SCAN").is_some() {
-        let dir = std::env::temp_dir().join("printertui-scan");
+        let dir = temp_base().join("scan");
         if let Ok(rd) = std::fs::read_dir(&dir) {
             let mut paths: Vec<_> = rd
                 .flatten()
@@ -2126,7 +2126,7 @@ impl App {
         let Some((device, _)) = self.scanners.as_ref().and_then(|l| l.get(self.scanner)).cloned() else {
             return self.status = failed(t().no_scanner_selected);
         };
-        let dir = std::env::temp_dir().join("printertui-scan");
+        let dir = temp_base().join("scan");
         let n = retake.as_ref().and_then(|o| self.scans.iter().position(|p| p.orig == *o)).unwrap_or(self.scans.len()) + 1;
         // unique name: pages can be deleted and reordered, and old edits must not be reused
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
@@ -2209,7 +2209,7 @@ impl App {
         if self.editing.is_some() {
             return self.status = t().edit_running.into();
         }
-        let pdf = std::env::temp_dir().join("printertui-scan").join("copy.pdf");
+        let pdf = temp_base().join("scan").join("copy.pdf");
         let (dpi, scale, paper) = (SCAN_DPI[self.scan_dpi], SCALES[self.scale], PAPERS[self.paper]);
         self.spawn(t().printing_copy, move || {
             let res = images_to_pdf(&files, dpi, &[])

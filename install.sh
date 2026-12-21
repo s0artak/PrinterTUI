@@ -728,7 +728,7 @@ do_uninstall() {
         run rm -f "$bin" 2>/dev/null || as_root rm -f "$bin"
     done
     say "$T_rm_cfg"
-    run rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/printertui" "${TMPDIR:-/tmp}/printertui" "${TMPDIR:-/tmp}/printertui-scan" "${TMPDIR:-/tmp}/printertui-sounds"
+    run rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/printertui" "${XDG_CACHE_HOME:-$HOME/.cache}/printertui" "${TMPDIR:-/tmp}/printertui" "${TMPDIR:-/tmp}/printertui-scan" "${TMPDIR:-/tmp}/printertui-sounds"
     # installed from source by an earlier run
     if [ -f "$HOME/.local/.crates.toml" ] && command -v cargo >/dev/null; then
         run cargo uninstall --root "$HOME/.local" printertui 2>/dev/null || true

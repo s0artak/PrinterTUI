@@ -359,7 +359,7 @@ pub fn pick_files() -> Vec<String> {
 /// Needs the terminal in normal mode.
 #[cfg(not(target_os = "macos"))]
 pub fn pick_files() -> Vec<String> {
-    let out = std::env::temp_dir().join(format!("printertui-pick-{}", std::process::id()));
+    let out = temp_base().join(format!("pick-{}", std::process::id()));
     let o = out.to_str().unwrap_or_default();
     let pickers: [(&str, Vec<String>); 4] = [
         ("yazi", vec![format!("--chooser-file={o}")]),
@@ -679,7 +679,7 @@ fn tesseract_pdf(pages: &[String], out: &str, dpi: u32, lang: &str) -> Result<Ve
     let langs = run("tesseract", &["--list-langs"]).map_err(|_| "Searchable PDF needs tesseract (and tesseract-data-<language>)")?;
     let installed: Vec<&str> = langs.lines().skip(1).filter(|l| *l != "osd").collect();
     let langs = ocr_langs(&installed, lang);
-    let tmp = std::env::temp_dir().join(format!("printertui-ocr-{}", std::process::id()));
+    let tmp = temp_base().join(format!("ocr-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     // JPEG copies keep the PDF small (tesseract embeds the images as they are), and a list file
     // with one image per line makes tesseract write all pages into one PDF

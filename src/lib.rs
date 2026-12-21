@@ -79,12 +79,37 @@ pub fn page_count(file: &str) -> Option<u32> {
     (n > 0).then_some(n)
 }
 
-/// A temp folder of its own for each source file, so same-named files never overwrite each other.
+/// PrinterTUI's temp folder. On Linux it is in the user's cache (~/.cache/printertui, private),
+/// since /tmp is shared with other users; on Windows and macOS the temp folder is per-user already.
+pub fn temp_base() -> std::path::PathBuf {
+    static BASE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cache = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+            if let Some(dir) = cache.or_else(|| Some(std::env::home_dir()?.join(".cache"))).map(|c| c.join("printertui"))
+                && std::fs::create_dir_all(&dir).is_ok()
+                && std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_ok()
+            {
+                return dir;
+            }
+        }
+        std::env::temp_dir().join("printertui")
+    })
+    .clone()
+}
+
+/// A temp folder of its own for each version of a source file, so same-named files never overwrite
+/// each other and a file replaced by another (even an older one) is never served from the cache.
 pub fn work_dir(file: &str) -> Result<std::path::PathBuf, String> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     file.hash(&mut h);
-    let dir = std::env::temp_dir().join("printertui").join(format!("{:016x}", Hasher::finish(&h)));
+    if let Ok(meta) = std::fs::metadata(file) {
+        (meta.len(), meta.modified().ok()).hash(&mut h);
+    }
+    let dir = temp_base().join(format!("{:016x}", Hasher::finish(&h)));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     Ok(dir)
 }
@@ -142,7 +167,7 @@ pub fn to_pdf(file: &str) -> Result<String, String> {
     let d = stage.to_str().ok_or("Bad temp dir")?;
     // own profile, so a running LibreOffice window does not swallow the conversion
     // (a file URL: file:///tmp/... or file:///C:/Users/...)
-    let base = std::env::temp_dir().join("printertui");
+    let base = temp_base();
     let profile_path = base.to_string_lossy().replace('\\', "/").replace(' ', "%20");
     let profile = format!("-env:UserInstallation=file:///{}/profile", profile_path.trim_start_matches('/'));
     let res = run(&soffice(), &[&profile, "--headless", "--convert-to", "pdf", "--outdir", d, file])
@@ -542,16 +567,16 @@ pub fn stop_all() {
 pub fn prune_temp(max_age: std::time::Duration) {
     let cutoff = std::time::SystemTime::now().checked_sub(max_age);
     let stale = |p: &std::path::Path| cutoff.is_some_and(|c| std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t < c));
-    let base = std::env::temp_dir();
-    if let Ok(entries) = std::fs::read_dir(base.join("printertui")) {
+    let base = temp_base();
+    if let Ok(entries) = std::fs::read_dir(&base) {
         for e in entries.flatten() {
             let name = e.file_name();
-            if name != "sounds" && name != "profile" && stale(&e.path()) {
+            if name != "sounds" && name != "profile" && name != "scan" && stale(&e.path()) {
                 let _ = if e.path().is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) };
             }
         }
     }
-    if let Ok(entries) = std::fs::read_dir(base.join("printertui-scan")) {
+    if let Ok(entries) = std::fs::read_dir(base.join("scan")) {
         for e in entries.flatten() {
             if stale(&e.path()) {
                 let _ = std::fs::remove_file(e.path());
@@ -1515,6 +1540,30 @@ fn text_files_print_without_libreoffice() {
     assert!(plain_text(&dir.join("a.html").to_string_lossy()).is_none());
     assert!(plain_text(&pdf).is_none());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_file_replaced_by_an_older_one_is_not_served_from_the_cache() {
+    let dir = std::env::temp_dir().join(format!("printertui-stale-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let txt = dir.join("notes.txt").to_string_lossy().into_owned();
+    std::fs::write(&txt, "one page\n").unwrap();
+    assert_eq!(page_count(&printable(&txt, 100, "A4").unwrap()), Some(1));
+    // the new version is dated a day earlier, as a file copied with its old date would be
+    let text: String = (1..=150).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(&txt, text).unwrap();
+    let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    std::fs::File::options().write(true).open(&txt).unwrap().set_modified(day_ago).unwrap();
+    assert_eq!(page_count(&printable(&txt, 100, "A4").unwrap()), Some(3));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_temp_folder_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(temp_base()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
 }
 
 #[test]

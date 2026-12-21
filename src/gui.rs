@@ -2274,7 +2274,7 @@ impl GuiApp {
             self.status = failed(t().no_scanner_selected);
             return;
         };
-        let dir = std::env::temp_dir().join("printertui-scan");
+        let dir = temp_base().join("scan");
         let n = retake
             .as_ref()
             .and_then(|o| self.scans.iter().position(|p| p.orig == *o))
@@ -2461,9 +2461,7 @@ impl GuiApp {
             self.status = t().edit_running.into();
             return;
         }
-        let pdf = std::env::temp_dir()
-            .join("printertui-scan")
-            .join("copy.pdf");
+        let pdf = temp_base().join("scan").join("copy.pdf");
         let (dpi, scale, paper) = (
             SCAN_DPI[self.scan_dpi],
             SCALES[self.scale],
