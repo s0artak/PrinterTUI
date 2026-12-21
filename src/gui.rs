@@ -192,11 +192,11 @@ pub fn main() -> eframe::Result {
     // opened from Finder, the app gets only the system's PATH: add Homebrew's, where SANE and
     // Tesseract are
     #[cfg(target_os = "macos")]
-    if let Ok(path) = std::env::var("PATH") {
-        if !path.split(':').any(|d| d == "/opt/homebrew/bin") {
-            // SAFETY: no other thread is running yet
-            unsafe { std::env::set_var("PATH", format!("{path}:/opt/homebrew/bin:/usr/local/bin")) };
-        }
+    if let Ok(path) = std::env::var("PATH")
+        && !path.split(':').any(|d| d == "/opt/homebrew/bin")
+    {
+        // SAFETY: no other thread is running yet
+        unsafe { std::env::set_var("PATH", format!("{path}:/opt/homebrew/bin:/usr/local/bin")) };
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
