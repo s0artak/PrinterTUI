@@ -667,13 +667,20 @@ fn ipp_request(url: &str, op: u16, job: Option<i32>, extra: &[(&str, &[u8])], na
         attr(0x44, if i == 0 { "requested-attributes" } else { "" }, name.as_bytes());
     }
     body.push(0x03);
-    let res = minreq::post(format!("{transport}://{authority}{path}"))
-        .with_header("Content-Type", "application/ipp")
-        .with_body(body)
-        .with_timeout(3)
-        .send()
-        .map_err(|e| e.to_string())?;
-    Ok(res.into_bytes())
+    let send = |transport: &str| {
+        minreq::post(format!("{transport}://{authority}{path}"))
+            .with_header("Content-Type", "application/ipp")
+            .with_body(body.clone())
+            .with_timeout(3)
+            .send()
+    };
+    let res = match send(transport) {
+        // printers and CUPS sign their own certificates, and answer plain IPP on the same port
+        // too; these are status questions only, documents go through the print system
+        Err(e) if scheme == "ipps" && e.to_string().contains("certificate") => send("http"),
+        res => res,
+    };
+    Ok(res.map_err(|e| e.to_string())?.into_bytes())
 }
 
 /// Asks a printer for attributes over IPP (Get-Printer-Attributes), or about one of its jobs
