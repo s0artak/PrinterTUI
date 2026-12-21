@@ -9,7 +9,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Devices::Enumeration::DeviceInformation;
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::Properties::DEVPROPTYPE;
-use windows::Win32::Foundation::DEVPROPKEY;
+use windows::Win32::Foundation::{DEVPROPKEY, POINT};
 use windows::Devices::Scanners::{ImageScanner, ImageScannerColorMode, ImageScannerFormat, ImageScannerResolution, ImageScannerScanSource};
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
@@ -17,7 +17,7 @@ use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Storage::StorageFolder;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Printing::*;
-use windows::Win32::Storage::Xps::{AbortDoc, DC_DUPLEX, DeviceCapabilitiesW, EndDoc, EndPage, StartDocW, StartPage, DOCINFOW};
+use windows::Win32::Storage::Xps::{AbortDoc, DC_DUPLEX, DC_MEDIATYPENAMES, DC_MEDIATYPES, DC_PAPERS, DC_PAPERSIZE, DeviceCapabilitiesW, EndDoc, EndPage, StartDocW, StartPage, DOCINFOW, PRINTER_DEVICE_CAPABILITIES};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 
@@ -168,6 +168,53 @@ pub fn printer_labels(queues: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// A list the printer's driver gives (DeviceCapabilitiesW), `T` being one entry.
+fn driver_list<T: Copy>(printer: &str, port: &str, what: PRINTER_DEVICE_CAPABILITIES) -> Vec<T> {
+    let (name, port) = (wide(printer), wide(port));
+    let ask = |out: Option<PWSTR>| unsafe { DeviceCapabilitiesW(PCWSTR(name.as_ptr()), PCWSTR(port.as_ptr()), what, out, None) };
+    let n = ask(None);
+    if n <= 0 {
+        return Vec::new();
+    }
+    // T is plain numbers (ids, sizes, names), for which zero is valid
+    let mut list = vec![unsafe { std::mem::zeroed::<T>() }; n as usize];
+    if ask(Some(PWSTR(list.as_mut_ptr() as *mut u16))) <= 0 {
+        return Vec::new();
+    }
+    list
+}
+
+/// The driver's paper ids and their sizes in tenths of a millimetre.
+fn driver_papers(printer: &str, port: &str) -> Vec<(u16, POINT)> {
+    driver_list::<u16>(printer, port, DC_PAPERS).into_iter().zip(driver_list::<POINT>(printer, port, DC_PAPERSIZE)).collect()
+}
+
+/// The driver's id for a paper in PAPERS, found by its size (within 2 mm, either way round).
+fn paper_id(papers: &[(u16, POINT)], paper: &str) -> Option<u16> {
+    let (w, h) = paper_inches(paper);
+    let (w, h) = ((w * 254.0) as i32, (h * 254.0) as i32);
+    let near = |a: i32, b: i32| (a - b).abs() <= 20;
+    papers.iter().find(|(_, s)| (near(s.x, w) && near(s.y, h)) || (near(s.x, h) && near(s.y, w))).map(|(id, _)| *id)
+}
+
+/// The driver's media type for glossy photo paper: the standard one, or one named so.
+fn photo_media(printer: &str, port: &str) -> Option<u32> {
+    let ids = driver_list::<u32>(printer, port, DC_MEDIATYPES);
+    if ids.contains(&DMMEDIA_GLOSSY) {
+        return Some(DMMEDIA_GLOSSY);
+    }
+    // 64 characters a name
+    let names = driver_list::<[u16; 64]>(printer, port, DC_MEDIATYPENAMES);
+    ids.into_iter().zip(names).find_map(|(id, name)| {
+        let name = String::from_utf16_lossy(&name).to_lowercase();
+        ["photo", "foto", "glossy"].iter().any(|w| name.contains(w)).then_some(id)
+    })
+}
+
+fn port_of(printer: &str) -> String {
+    installed().into_iter().find(|(name, ..)| name == printer).map(|(_, port, ..)| port).unwrap_or_default()
+}
+
 /// True when the printer's driver says it turns the sheet itself (so Double-sided needs no flipping).
 pub fn supports_duplex(printer: &str) -> bool {
     let Some((_, port, ..)) = installed().into_iter().find(|(name, ..)| name == printer) else { return false };
@@ -262,6 +309,9 @@ fn pdfium() -> Result<&'static Pdfium, String> {
 /// one side at a time).
 fn devmode(printer: &str, job: &Job, landscape: bool) -> Result<Vec<u64>, String> {
     let name = wide(printer);
+    let port = port_of(printer);
+    let paper_id = paper_id(&driver_papers(printer, &port), job.paper);
+    let photo = if job.quality == PHOTO { photo_media(printer, &port) } else { None };
     with_printer(printer, |h| unsafe {
         let size = DocumentPropertiesW(None, h, PCWSTR(name.as_ptr()), None, None, 0);
         if size <= 0 {
@@ -270,14 +320,22 @@ fn devmode(printer: &str, job: &Job, landscape: bool) -> Result<Vec<u64>, String
         let mut buf = vec![0u64; (size as usize).div_ceil(8)];
         let dm = buf.as_mut_ptr() as *mut DEVMODEW;
         DocumentPropertiesW(None, h, PCWSTR(name.as_ptr()), Some(dm), None, DM_OUT_BUFFER.0);
-        let paper = match job.paper {
-            "Letter" => DMPAPER_LETTER,
-            "Legal" => DMPAPER_LEGAL,
-            "A5" => DMPAPER_A5,
-            "A3" => DMPAPER_A3,
-            _ => DMPAPER_A4,
-        };
+        let paper = paper_id.map_or_else(
+            || match job.paper {
+                "Letter" => DMPAPER_LETTER,
+                "Legal" => DMPAPER_LEGAL,
+                "A5" => DMPAPER_A5,
+                "A3" => DMPAPER_A3,
+                "A6" => DMPAPER_A6,
+                _ => DMPAPER_A4,
+            },
+            u32::from,
+        );
         (*dm).Anonymous1.Anonymous1.dmPaperSize = paper as i16;
+        if let Some(media) = photo {
+            (*dm).dmMediaType = media;
+            (*dm).dmFields |= DM_MEDIATYPE;
+        }
         (*dm).dmDuplex = if !job.sides { DMDUP_SIMPLEX } else if landscape { DMDUP_HORIZONTAL } else { DMDUP_VERTICAL };
         (*dm).dmFields |= DM_PAPERSIZE | DM_DUPLEX;
         if landscape {
@@ -436,6 +494,10 @@ pub fn printer_state(queue: &str) -> PrinterState {
             state.problems.push(problem.into());
         }
     }
+    // the driver knows what the printer takes
+    let papers = driver_papers(queue, &port);
+    state.papers = (!papers.is_empty()).then(|| PAPERS.into_iter().filter(|p| paper_id(&papers, p).is_some()).collect());
+    state.photo = photo_media(queue, &port).is_some();
     state
 }
 

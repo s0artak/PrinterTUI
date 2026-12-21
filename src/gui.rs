@@ -820,6 +820,8 @@ fn dummy_state() -> PrinterState {
         ],
         ink_source: InkSource::Demo,
         problems: Vec::new(),
+        papers: None,
+        photo: true,
     }
 }
 
@@ -1437,6 +1439,15 @@ impl GuiApp {
         if let Err(e) = self.save() {
             self.status = fill(t().settings_not_saved, &[("e", &e)]);
         }
+    }
+
+    /// What the selected printer takes, as far as it is known.
+    fn caps(&self) -> PrinterState {
+        self.state
+            .as_ref()
+            .filter(|(q, _)| self.printers.get(self.printer) == Some(q))
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default()
     }
 
     fn hop(&mut self, row: usize) {
@@ -3618,8 +3629,9 @@ impl GuiApp {
 
         // 6: Paper (1-click segmented buttons)
         self.form_row(ui, p, R_PAPER, t.labels[R_PAPER], |app, ui, hop| {
+            let caps = app.caps();
             let mut idx = app.paper;
-            if segmented(ui, p, &mut idx, &PAPERS, hop) {
+            if choose(ui, p, "paper", &mut idx, &PAPERS, |i| caps.takes(PAPERS[i]), hop) {
                 app.paper = idx;
                 app.hop(R_PAPER);
             }
@@ -3690,8 +3702,9 @@ impl GuiApp {
 
         // 10: Quality
         self.form_row(ui, p, R_QUALITY, t.labels[R_QUALITY], |app, ui, hop| {
+            let caps = app.caps();
             let mut idx = app.quality;
-            if segmented(ui, p, &mut idx, &t.qualities, hop) {
+            if choose(ui, p, "quality", &mut idx, &t.qualities, |i| caps.offers(i), hop) {
                 app.quality = idx;
                 app.hop(R_QUALITY);
             }
@@ -4927,8 +4940,10 @@ impl GuiApp {
                         ui.add_space(2.0);
                         let mut changed = false;
 
+                        let caps = self.caps();
                         changed |= draw_row(ui, t.labels[R_PAPER], &mut |ui| {
-                            segmented(ui, p, &mut self.paper, &PAPERS, false)
+                            let ok = |i: usize| caps.takes(PAPERS[i]);
+                            choose(ui, p, "quick_paper", &mut self.paper, &PAPERS, ok, false)
                         });
                         changed |= draw_row(ui, t.labels[R_COLOR], &mut |ui| {
                             let mut idx = usize::from(self.color);
@@ -4987,7 +5002,8 @@ impl GuiApp {
                             c
                         });
                         changed |= draw_row(ui, t.labels[R_QUALITY], &mut |ui| {
-                            segmented(ui, p, &mut self.quality, &t.qualities, false)
+                            let ok = |i: usize| caps.offers(i);
+                            choose(ui, p, "quick_quality", &mut self.quality, &t.qualities, ok, false)
                         });
 
                         if changed {
@@ -5762,6 +5778,38 @@ fn draw_fitted_page(
         StrokeKind::Outside,
     );
     resp
+}
+
+/// `segmented` over the options the printer takes (and the current one); a drop-down past five.
+fn choose(
+    ui: &mut egui::Ui,
+    p: Palette,
+    id: &str,
+    current: &mut usize,
+    options: &[&str],
+    ok: impl Fn(usize) -> bool,
+    hop: bool,
+) -> bool {
+    let shown: Vec<usize> = (0..options.len()).filter(|&i| i == *current || ok(i)).collect();
+    let labels: Vec<&str> = shown.iter().map(|&i| options[i]).collect();
+    let mut pos = shown.iter().position(|&i| i == *current).unwrap_or(0);
+    let changed = if labels.len() <= 5 {
+        segmented(ui, p, &mut pos, &labels, hop)
+    } else {
+        let mut changed = false;
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(RichText::new(labels[pos]).color(if hop { p.yellow } else { p.text }))
+            .show_ui(ui, |ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    changed |= ui.selectable_value(&mut pos, i, *label).changed();
+                }
+            });
+        changed
+    };
+    if changed {
+        *current = shown[pos];
+    }
+    changed
 }
 
 fn segmented(

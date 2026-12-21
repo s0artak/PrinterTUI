@@ -413,6 +413,8 @@ fn dummy_state() -> PrinterState {
         ink: vec![(0x00AEEF, 92, false), (0xE83E8C, 78, false), (0xFFC107, 66, false), (0x222222, 85, false)],
         ink_source: InkSource::Demo,
         problems: Vec::new(),
+        papers: None,
+        photo: true,
     }
 }
 
@@ -1183,6 +1185,11 @@ impl App {
         }
     }
 
+    /// What the selected printer takes, as far as it is known.
+    fn caps(&self) -> PrinterState {
+        self.state.as_ref().filter(|(q, _)| self.printers.get(self.printer) == Some(q)).map(|(_, s)| s.clone()).unwrap_or_default()
+    }
+
     fn step_value(&mut self, fwd: bool) {
         let step = |i: usize, n: usize| if n == 0 { 0 } else if fwd { (i + 1) % n } else { (i + n - 1) % n };
         if self.tab == Tab::Settings {
@@ -1236,11 +1243,17 @@ impl App {
             }
             4 if !self.duplex => self.reverse = !self.reverse,
             4 => self.reverse_back = !self.reverse_back,
-            6 => self.paper = step(self.paper, PAPERS.len()),
+            6 => {
+                let caps = self.caps();
+                self.paper = step_to(self.paper, PAPERS.len(), fwd, |i| caps.takes(PAPERS[i]));
+            }
             7 => self.copies = if fwd { self.copies + 1 } else { (self.copies - 1).max(1) },
             8 => self.per_sheet = step(self.per_sheet, PER_SHEET.len()),
             SCALE => self.scale = step(self.scale, SCALES.len()),
-            QUALITY => self.quality = step(self.quality, QUALITIES.len()),
+            QUALITY => {
+                let caps = self.caps();
+                self.quality = step_to(self.quality, QUALITIES.len(), fwd, |i| caps.offers(i));
+            }
             _ => {}
         }
     }

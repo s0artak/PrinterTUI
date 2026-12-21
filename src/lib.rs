@@ -31,13 +31,17 @@ static CONVERT: Mutex<()> = Mutex::new(());
 static PREPARE: Mutex<()> = Mutex::new(());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub const PAPERS: [&str; 5] = ["A4", "Letter", "Legal", "A5", "A3"];
+/// Paper sizes, as CUPS names them; the printer's own list hides the ones it does not take.
+pub const PAPERS: [&str; 8] = ["A4", "Letter", "Legal", "A5", "A3", "A6", "4x6", "5x7"];
 /// Pages per sheet side (`number-up`).
 pub const PER_SHEET: [u32; 6] = [1, 2, 4, 6, 9, 16];
 /// Content size in percent of the page, see `scale_pdf`.
 pub const SCALES: [u32; 9] = [25, 50, 75, 90, 100, 110, 125, 150, 200];
 /// Print quality; IPP's `print-quality` is 3 + the index (3 draft, 4 normal, 5 high).
-pub const QUALITIES: [&str; 3] = ["draft", "normal", "high"];
+/// Photo (6 in a Job) is high quality on glossy photo paper, for printers that take it.
+pub const QUALITIES: [&str; 4] = ["draft", "normal", "high", "photo"];
+/// `Job::quality` for photo paper.
+pub const PHOTO: u32 = 6;
 /// Hit & Run: how long the stack has to be flipped before the back side prints by itself.
 pub const HIT_AND_RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -146,8 +150,30 @@ pub fn paper_inches(paper: &str) -> (f32, f32) {
         "Legal" => (8.5, 14.0),
         "A5" => (5.83, 8.27),
         "A3" => (11.69, 16.54),
+        "A6" => (4.13, 5.83),
+        "4x6" => (4.0, 6.0),
+        "5x7" => (5.0, 7.0),
         _ => (8.27, 11.69),
     }
+}
+
+/// The start of a paper's IPP (PWG 5101.1) name, as printers list it in media-supported.
+fn paper_pwg(paper: &str) -> &'static str {
+    match paper {
+        "Letter" => "na_letter_",
+        "Legal" => "na_legal_",
+        "A5" => "iso_a5_",
+        "A3" => "iso_a3_",
+        "A6" => "iso_a6_",
+        "4x6" => "na_index-4x6_",
+        "5x7" => "na_5x7_",
+        _ => "iso_a4_",
+    }
+}
+
+/// The next (or previous) of `n` choices from `cur` that is `ok`; `cur` when none is.
+pub fn step_to(cur: usize, n: usize, fwd: bool, ok: impl Fn(usize) -> bool) -> usize {
+    (1..=n).map(|k| if fwd { (cur + k) % n } else { (cur + n - k) % n }).find(|&i| ok(i)).unwrap_or(cur)
 }
 
 /// Converts a document, text or image to PDF with LibreOffice, returns the PDF path.
@@ -775,6 +801,10 @@ pub struct PrinterState {
     /// What needs a person, as IPP printer-state-reasons without their -error / -warning
     /// ending: "media-empty", "media-jam", "door-open", "offline", "stopped"...
     pub problems: Vec<String>,
+    /// The PAPERS the printer takes; None when it does not say.
+    pub papers: Option<Vec<&'static str>>,
+    /// It takes glossy photo paper (IPP media-type photographic-glossy).
+    pub photo: bool,
 }
 
 impl PrinterState {
@@ -817,7 +847,20 @@ impl PrinterState {
             problems.push("stopped".into());
         }
         problems.dedup();
-        PrinterState { ink, ink_source: InkSource::Unknown, problems }
+        let media = texts("media-supported");
+        let papers = (!media.is_empty()).then(|| PAPERS.into_iter().filter(|p| media.iter().any(|m| m.starts_with(paper_pwg(p)))).collect());
+        let photo = texts("media-type-supported").iter().any(|t| t == "photographic-glossy");
+        PrinterState { ink, ink_source: InkSource::Unknown, problems, papers, photo }
+    }
+
+    /// Whether the printer takes a paper in PAPERS; yes when it does not say.
+    pub fn takes(&self, paper: &str) -> bool {
+        self.papers.as_ref().is_none_or(|p| p.contains(&paper))
+    }
+
+    /// Whether a quality in QUALITIES suits the printer: photo needs photo paper.
+    pub fn offers(&self, quality: usize) -> bool {
+        3 + quality as u32 != PHOTO || self.photo
     }
 }
 
@@ -1549,6 +1592,28 @@ fn text_files_print_without_libreoffice() {
     assert!(plain_text(&dir.join("a.html").to_string_lossy()).is_none());
     assert!(plain_text(&pdf).is_none());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn papers_and_photo_paper_come_from_the_printer() {
+    let text = |v: &[&str]| v.iter().map(|s| IppValue::Text(s.to_string())).collect::<Vec<_>>();
+    // part of an HP Smart Tank's lists
+    let attrs: IppAttributes = [
+        ("media-supported".to_string(), text(&["na_letter_8.5x11in", "na_legal_8.5x14in", "iso_a4_210x297mm", "iso_a5_148x210mm", "iso_a6_105x148mm", "na_index-4x6_4x6in", "na_5x7_5x7in", "om_small-photo_100x150mm"])),
+        ("media-type-supported".to_string(), text(&["stationery", "photographic-glossy", "com.hp-advanced-photo"])),
+    ]
+    .into();
+    let state = PrinterState::from(&attrs);
+    assert_eq!(state.papers.as_deref(), Some(&["A4", "Letter", "Legal", "A5", "A6", "4x6", "5x7"][..]));
+    assert!(!state.takes("A3") && state.takes("4x6"));
+    assert!(state.photo && state.offers(3));
+    // a printer that does not say takes every paper, but photo paper is not offered
+    let unknown = PrinterState::default();
+    assert!(unknown.takes("A3") && !unknown.offers(3) && unknown.offers(2));
+    // stepping skips what the printer does not take: A3 (4) on from A5 (3), and back
+    assert_eq!(step_to(3, PAPERS.len(), true, |i| state.takes(PAPERS[i])), 5);
+    assert_eq!(step_to(5, PAPERS.len(), false, |i| state.takes(PAPERS[i])), 3);
+    assert_eq!(step_to(2, QUALITIES.len(), true, |i| unknown.offers(i)), 0);
 }
 
 #[test]

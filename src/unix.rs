@@ -133,7 +133,9 @@ fn lpoption(lpoptions: &str, key: &str) -> Option<String> {
 /// The printer's ink and problems: asked over IPP when CUPS reaches it that way (live, and
 /// "offline" when it does not answer), else CUPS' copy from its last job.
 pub fn printer_state(queue: &str) -> PrinterState {
-    let (uri, cached) = match local_cups_attrs(queue, &["device-uri", "printer-state", "printer-state-reasons", "marker-colors", "marker-levels", "marker-low-levels"]) {
+    // the queue's papers and paper types are what lp can ask for
+    let names = ["device-uri", "printer-state", "printer-state-reasons", "marker-colors", "marker-levels", "marker-low-levels", "media-supported", "media-type-supported"];
+    let (uri, cached) = match local_cups_attrs(queue, &names) {
         Some(attrs) => (ipp_text(&attrs, "device-uri").unwrap_or_default(), PrinterState::from(&attrs)),
         None => {
             let opts = run("lpoptions", &["-p", queue]).unwrap_or_default();
@@ -149,6 +151,7 @@ pub fn printer_state(queue: &str) -> PrinterState {
         Ok(attrs) => {
             let mut state = PrinterState::from(&attrs);
             state.ink_source = InkSource::Ipp;
+            (state.papers, state.photo) = (cached.papers, cached.photo);
             state
         }
         Err(_) => {
@@ -413,7 +416,10 @@ pub fn lp_args(job: &Job) -> Vec<String> {
         a.extend(["-o".into(), format!("number-up={}", job.per_sheet)]);
     }
     if job.quality != 4 {
-        a.extend(["-o".into(), format!("print-quality={}", job.quality)]);
+        a.extend(["-o".into(), format!("print-quality={}", job.quality.min(5))]);
+    }
+    if job.quality == PHOTO {
+        a.extend(["-o".into(), "media-type=photographic-glossy".into()]);
     }
     a.extend(["--".into(), job.file.clone()]);
     a
@@ -757,7 +763,10 @@ fn duplex_is_read_from_the_queue_options() {
     };
     assert!(lp_args(&job).contains(&"sides=two-sided-long-edge".to_string()));
     assert!(lp_args(&job).contains(&"print-quality=5".to_string()));
-    assert!(!lp_args(&Job { quality: 4, ..job }).iter().any(|a| a.starts_with("print-quality")));
+    assert!(!lp_args(&Job { quality: 4, ..job.clone() }).iter().any(|a| a.starts_with("print-quality")));
+    let photo = lp_args(&Job { quality: PHOTO, paper: "4x6", ..job });
+    assert!(photo.contains(&"print-quality=5".to_string()) && photo.contains(&"media-type=photographic-glossy".to_string()));
+    assert!(photo.contains(&"media=4x6".to_string()));
 }
 
 #[test]
