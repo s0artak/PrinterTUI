@@ -1,4 +1,4 @@
-# Printer setup help (pending)
+# Printer setup help
 
 Goal: get a printer from the box to the point where PrinterTUI can use it.
 
@@ -7,6 +7,12 @@ Goal: get a printer from the box to the point where PrinterTUI can use it.
 - Most printers from the last ~10 years (HP, Epson, Canon, Brother, Xerox, Kyocera, Ricoh, Lexmark, Samsung, Konica Minolta) work without drivers (IPP Everywhere, AirPrint, Mopria). PrinterTUI already adds them that way.
 - What usually blocks people: getting the printer on Wi-Fi, enabling IPP / AirPrint / eSCL in its web page, and USB-only printers that need a driver.
 - Downloading manufacturers' manuals is not an option: they are copyrighted (cannot ship in the repo), large, and go stale.
+
+## Status
+
+The Printer Doctor is in the app (`?` in the terminal, a button in the GUI): it checks CUPS or the
+Windows Spooler, USB printers without a driver and network printers, and offers to add the ones it
+finds. Steps per brand (step 2 below) are still to do.
 
 ## Plan
 

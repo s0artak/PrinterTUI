@@ -1,15 +1,15 @@
 # PrinterTUI on Windows
 
 Goal: one `printertui.exe` that prints, scans and saves on Windows 10/11 with nothing else to install
-(LibreOffice stays optional for Office files, as on Linux/macOS). It stays the same terminal UI:
-crossterm runs in Windows Terminal, which Windows 11 opens on double-click.
+(LibreOffice stays optional for Office files, as on Linux/macOS). It started as the terminal UI; Windows
+and macOS now open a desktop GUI (egui) with the same layout, and Linux keeps the terminal.
 
 ## Decisions
 
 | Area | Linux / macOS today | Windows | Why |
 | --- | --- | --- | --- |
 | Printers, default, jobs, cancel | `lpstat`, `lpoptions`, `lpq`, `cancel` | winspool: `EnumPrintersW`, `GetDefaultPrinterW`, `EnumJobsW`, `SetJobW` | Built into Windows, no admin needed |
-| Print a PDF | `lp` | pdfium (`pdfium-render`) draws each page into a GDI printer DC, `StartDocW` gives the job id | Permissive license, `pdfium.dll` embedded in the exe and unpacked on first use: still one file. SumatraPDF was the alternative, but it is GPL and a second exe |
+| Print a PDF | `lp` | pdfium (`pdfium-render`) draws each page into a GDI printer DC at the printer's dpi, in bands of up to 64 MB; `StartDocW` gives the job id | Permissive license, `pdfium.dll` embedded in the exe and unpacked on first use: still one file. SumatraPDF was the alternative, but it is GPL and a second exe |
 | Page ranges, copies, manual duplex | `lp -o page-ranges ...` | Same `parse_ranges`/`split_duplex`, pages picked in Rust, copies in `DEVMODE` | The logic is already pure Rust |
 | Find and add network printers | `lpinfo -v`, `sudo lpadmin -m everywhere` | mDNS `_ipp._tcp` (`mdns-sd`), `Add-Printer -IppURL` in an elevated PowerShell | Windows picks its IPP class driver, the `-m everywhere` equivalent |
 | Scan | eSCL over `curl`, SANE `scanimage` | eSCL over `minreq` + WinRT `ImageScanner` (USB, and network scanners Windows already added) | WinRT covers WIA without COM plumbing |
@@ -21,7 +21,9 @@ crossterm runs in Windows Terminal, which Windows 11 opens on double-click.
 | File picker | yazi/lf/ranger/nnn/fzf | Native dialog (`rfd`) | |
 | Stop children on quit | `pkill`/`kill` | `taskkill /T /F` | |
 | Settings | `~/.config/printertui/config` | `%APPDATA%\printertui\config` | |
-| Image preview | kitty graphics or half blocks | half blocks | Sixel later, only if wanted |
+| Image preview | kitty graphics or half blocks | the GUI draws it | |
+| Paper sizes, photo paper | `lpoptions`, IPP `media-supported` | `DeviceCapabilitiesW` (`DC_PAPERS`, `DC_MEDIATYPES`) | Only what the driver takes is offered |
+| HEIC photos | sips (macOS), libheif / ImageMagick (Linux) | WinRT `BitmapDecoder` | Needs the Store's HEIF and HEVC extensions |
 
 The pure-Rust replacements (`image`, `pdf-writer`, `lopdf`, `minreq`) go in for Linux and macOS too:
 one code path to test, and ImageMagick, qpdf and curl stop being dependencies there.
@@ -42,24 +44,23 @@ one code path to test, and ImageMagick, qpdf and curl stop being dependencies th
 
 ## Status
 
-Phases 1–5 are done. CI builds Windows x86_64 and ARM and runs the tests there, including a real
+Phases 1–5 are done, and the desktop GUI replaced the terminal UI on Windows and macOS (screen
+readers through AccessKit). CI builds Windows x86_64 and ARM and runs the tests there, including a real
 print through pdfium to "Microsoft Print to PDF". `install.ps1` has the same menus, languages and
 pixel-art printer as `install.sh`; `pwsh test/installer-preview.ps1 [fresh|jam|smudge]` plays it.
 
 Known limits:
-- Untested on real hardware: printing to a physical printer, scanning (WinRT), OCR, Add-Printer, the file dialog.
-- Wine can start the exe but its console garbles full-screen apps, and it cannot run PowerShell,
-  so neither is a stand-in for Windows.
-- Flags in the language menu show as letters on Windows (no flag emoji in Windows' fonts).
+- Untested on real hardware: printing to a physical printer, scanning (WinRT), OCR, Add-Printer.
+- Wine cannot run PowerShell and is no stand-in for Windows.
+- Both-sided scanning from the feeder is not offered on Windows (WinRT does not expose it).
 - OCR uses the Windows user's language only, not several at once like tesseract.
 - The exe is unsigned: SmartScreen warns on first run until it is signed or well known.
-- The installer needs a release that has the Windows exe (a new tag after merging).
 
-Later, only if asked for: code signing (SignPath, free for open source), winget/Scoop, a GUI (egui).
+Later, only if asked for: code signing (SignPath, free for open source); winget manifests are in `packaging/winget`.
 
 ## Checklist on a real Windows machine
 
-- [ ] Double-click `printertui.exe` opens it in Windows Terminal
+- [ ] Double-click `printertui.exe` opens the GUI
 - [ ] Printers listed, default one selected
 - [ ] Print a PDF: page range, copies, manual double-sided, cancel a job
 - [ ] Add a network printer
@@ -67,3 +68,5 @@ Later, only if asked for: code signing (SignPath, free for open source), winget/
 - [ ] Rotate, filter, reorder, save as PDF / PNG / searchable PDF
 - [ ] Print a .docx with LibreOffice installed, clear error without it
 - [ ] Settings remembered between runs
+- [ ] Print a HEIC photo, and at 600 dpi on a real printer
+- [ ] Narrator reads the controls
