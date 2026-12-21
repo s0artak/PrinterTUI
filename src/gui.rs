@@ -2879,7 +2879,8 @@ impl GuiApp {
             }
             return;
         }
-        // Ctrl+1/2/3 jump straight to Print/Scan/Settings even if a text field is focused
+        // Ctrl+1/2/3 jump straight to Print/Scan/Settings even if a text field is focused, and
+        // Ctrl+Tab steps through them, as plain Tab moves between controls (screen readers need it)
         let mut tab_switch = None;
         ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::COMMAND, Key::Num1) {
@@ -2888,13 +2889,13 @@ impl GuiApp {
                 tab_switch = Some(Tab::Scan);
             } else if i.consume_key(egui::Modifiers::COMMAND, Key::Num3) {
                 tab_switch = Some(Tab::Settings);
-            } else if !typing && i.consume_key(egui::Modifiers::SHIFT, Key::Tab) {
+            } else if i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Tab) {
                 tab_switch = Some(match self.tab {
                     Tab::Print => Tab::Settings,
                     Tab::Scan => Tab::Print,
                     Tab::Settings => Tab::Scan,
                 });
-            } else if !typing && i.consume_key(egui::Modifiers::NONE, Key::Tab) {
+            } else if i.consume_key(egui::Modifiers::CTRL, Key::Tab) {
                 tab_switch = Some(match self.tab {
                     Tab::Print => Tab::Scan,
                     Tab::Scan => Tab::Settings,
@@ -5709,6 +5710,8 @@ fn draw_empty_doc_art(ui: &mut egui::Ui, p: Palette, scan_beam: bool) {
 /// Crisp vector speaker toggle button (never depends on system emoji fonts).
 fn speaker_btn(ui: &mut egui::Ui, p: Palette, muted: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), Sense::click());
+    // painted by hand, so screen readers need its name
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, muted, t().muted));
     let fill = if resp.hovered() {
         p.control_hover
     } else {
@@ -5837,6 +5840,7 @@ fn draw_fitted_page(
     let scale = (avail.x / tex_size.x.max(1.0)).min(avail.y / tex_size.y.max(1.0));
     let draw_size = (tex_size * scale).max(Vec2::splat(16.0));
     let (rect, resp) = ui.allocate_exact_size(avail, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, t().preview));
     let img_rect = Rect::from_center_size(rect.center(), draw_size);
     let painter = ui.painter();
     // Subtle paper drop shadow
@@ -6136,6 +6140,22 @@ mod tests {
         app.quitting = true;
         let out = ctx.run(close(), |ctx| app.render_ui(ctx));
         assert!(!cancelled(&out));
+    }
+
+    #[test]
+    fn gui_ctrl_tab_switches_tabs_and_plain_tab_is_left_for_focus() {
+        let tab = |modifiers| egui::RawInput {
+            events: vec![egui::Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers }],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut app = GuiApp::new_state(false, String::new(), true);
+        let _ = ctx.run(tab(egui::Modifiers::NONE), |ctx| app.render_ui(ctx));
+        assert!(matches!(app.tab, Tab::Print));
+        let _ = ctx.run(tab(egui::Modifiers::CTRL), |ctx| app.render_ui(ctx));
+        assert!(matches!(app.tab, Tab::Scan));
+        let _ = ctx.run(tab(egui::Modifiers::CTRL | egui::Modifiers::SHIFT), |ctx| app.render_ui(ctx));
+        assert!(matches!(app.tab, Tab::Print));
     }
 
     #[test]
