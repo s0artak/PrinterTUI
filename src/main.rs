@@ -166,6 +166,9 @@ struct App {
     /// The last known state of a printer (by queue), the check running, and when it started.
     state: Option<(String, PrinterState)>,
     checking: Option<mpsc::Receiver<Done>>,
+    /// What the selected scanner can do, and the question while it is asked.
+    scan_caps: Option<(String, ScannerCaps)>,
+    asking_scanner: Option<mpsc::Receiver<Done>>,
     polling: Option<mpsc::Receiver<Done>>,
     checked: Instant,
     printer: usize,
@@ -328,6 +331,8 @@ fn new_app(scan: bool, file: String, dummy: bool) -> App {
         loading: None,
         state: None,
         checking: None,
+        scan_caps: None,
+        asking_scanner: None,
         polling: None,
         checked: Instant::now(),
         printer: 0,
@@ -582,7 +587,12 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
             app.polling = None;
             done(app);
         }
+        if let Some(done) = app.asking_scanner.as_ref().and_then(finished) {
+            app.asking_scanner = None;
+            done(app);
+        }
         app.check_printer();
+        app.check_scanner();
         app.sync_view();
         if app.last_poll.elapsed() >= Duration::from_secs(1) {
             app.last_poll = Instant::now();
@@ -1191,7 +1201,7 @@ impl App {
 
     /// What the selected printer takes, as far as it is known.
     fn caps(&self) -> PrinterState {
-        self.state.as_ref().filter(|(q, _)| self.printers.get(self.printer) == Some(q)).map(|(_, s)| s.clone()).unwrap_or_default()
+        self.printer_state().cloned().unwrap_or_default()
     }
 
     fn step_value(&mut self, fwd: bool) {
@@ -1215,9 +1225,15 @@ impl App {
         if self.tab == Tab::Scan {
             match self.sel {
                 0 => self.scanner = step(self.scanner, self.scanners.as_ref().map_or(0, Vec::len)),
-                1 => self.scan_source = step(self.scan_source, SCAN_SOURCES.len()),
+                1 => {
+                    let caps = self.scanner_caps();
+                    self.scan_source = step_to(self.scan_source, SCAN_SOURCES.len(), fwd, |i| caps.offers_source(SCAN_SOURCES[i]));
+                }
                 2 => self.scan_mode = step(self.scan_mode, SCAN_MODES.len()),
-                3 => self.scan_dpi = step(self.scan_dpi, SCAN_DPI.len()),
+                3 => {
+                    let caps = self.scanner_caps();
+                    self.scan_dpi = step_to(self.scan_dpi, SCAN_DPI.len(), fwd, |i| caps.offers_dpi(SCAN_DPI[i]));
+                }
                 4 => self.scan_format = step(self.scan_format, SCAN_FORMATS.len()),
                 PAGE => self.cur = step(self.cur, self.scans.len()),
                 _ => {}
@@ -1839,7 +1855,7 @@ impl App {
         }
         if self.tab == Tab::Scan {
             let kept = self.scans.iter().filter(|p| p.keep).count();
-            let feeder = self.scan_source == 1;
+            let feeder = self.scan_source != 0;
             return match self.sel {
                 0 if self.scanners.as_ref().is_some_and(Vec::is_empty) => t().no_scanner_yet.into(),
                 0 => t().search_again.into(),
@@ -1920,6 +1936,24 @@ impl App {
             let state = printer_state(&queue);
             Box::new(move |app: &mut App| app.state = Some((queue, state)))
         }));
+    }
+
+    /// Asks the selected scanner what it can do, once for each scanner.
+    fn check_scanner(&mut self) {
+        let Some(device) = self.scanners.as_ref().and_then(|s| s.get(self.scanner)).map(|(d, _)| d.clone()) else { return };
+        if self.asking_scanner.is_some() || self.scan_caps.as_ref().is_some_and(|(d, _)| *d == device) {
+            return;
+        }
+        self.asking_scanner = Some(task(move || {
+            let caps = scanner_caps(&device).unwrap_or_else(ScannerCaps::unknown);
+            Box::new(move |app: &mut App| app.scan_caps = Some((device, caps)))
+        }));
+    }
+
+    /// What the selected scanner can do, as far as it is known.
+    fn scanner_caps(&self) -> ScannerCaps {
+        let device = self.scanners.as_ref().and_then(|s| s.get(self.scanner)).map(|(d, _)| d);
+        self.scan_caps.as_ref().filter(|(d, _)| Some(d) == device).map_or_else(ScannerCaps::unknown, |(_, c)| c.clone())
     }
 
     /// The selected printer's last known state.
@@ -2177,7 +2211,7 @@ impl App {
         let (mode, dpi, paper) = (SCAN_MODES[self.scan_mode], SCAN_DPI[self.scan_dpi], PAPERS[self.paper]);
         let source = SCAN_SOURCES[self.scan_source];
         // the feeder is read to the end of the stack; a retake is one page
-        let stack = source == "Feeder" && retake.is_none();
+        let stack = source != "Flatbed" && retake.is_none();
         self.scanning = true;
         sound::play(Sound::Scan);
         self.spawn(fill(t().scanning, &[("n", &n)]), move || {

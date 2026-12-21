@@ -617,9 +617,9 @@ pub fn scan_local(device: &str, mode: &str, dpi: u32, out: &str, source: &str) -
         vec!["-d".into(), device.into(), "--mode".into(), mode.into(), "--resolution".into(), dpi];
     // the feeder has a name of its own ("ADF", "ADF Duplex", "Automatic Document Feeder"...);
     // the glass is what scanimage uses when no source is given
-    if source == "Feeder" {
+    if source != "Flatbed" {
         let help = run("scanimage", &["-d", device, "--help"])?;
-        let adf = adf_source(&help).ok_or("This scanner has no document feeder")?;
+        let adf = adf_source(&help, source == "Duplex").ok_or("This scanner has no document feeder")?;
         args.extend(["--source".into(), adf]);
     }
     args.extend(["--format=png".into(), "-o".into(), out.into()]);
@@ -627,15 +627,36 @@ pub fn scan_local(device: &str, mode: &str, dpi: u32, out: &str, source: &str) -
     run("scanimage", &args).map(drop)
 }
 
-/// The first ADF source in `scanimage --help`, e.g. "ADF Front" in
-/// "    --source=Auto|ADF Front|ADF Back|Flatbed [Auto]"; backends name it "ADF", "ADF Duplex"
-/// or "Automatic Document Feeder".
-fn adf_source(help: &str) -> Option<String> {
-    let line = help.lines().find(|l| l.trim_start().starts_with("--source"))?;
-    line.split_once('=')?.1.split('[').next()?.split('|').map(str::trim).find(|c| {
+/// The values of an option in `scanimage --help`: "75|150|300dpi" in "    --resolution 75|150|300dpi [150]".
+fn sane_option<'a>(help: &'a str, name: &str) -> Option<&'a str> {
+    let rest = help.lines().map(str::trim_start).find_map(|l| l.strip_prefix(name)?.strip_prefix([' ', '=']))?;
+    Some(rest.split(" [").next().unwrap_or(rest).trim())
+}
+
+/// The first feeder source in `scanimage --help`, e.g. "ADF Front" in
+/// "    --source Auto|ADF Front|ADF Back|Flatbed [Auto]"; backends name it "ADF", "ADF Duplex"
+/// or "Automatic Document Feeder". `duplex` asks for the one that reads both sides.
+fn adf_source(help: &str, duplex: bool) -> Option<String> {
+    sane_option(help, "--source")?.split('|').map(str::trim).find(|c| {
         let c = c.to_ascii_uppercase();
-        c.contains("ADF") || c.contains("FEEDER")
+        (c.contains("ADF") || c.contains("FEEDER")) && c.contains("DUPLEX") == duplex
     }).map(String::from)
+}
+
+/// What a SANE scanner can do, from `scanimage --help`.
+pub fn local_scanner_caps(device: &str) -> Option<ScannerCaps> {
+    Some(sane_caps(&run("scanimage", &["-d", device, "--help"]).ok()?))
+}
+
+fn sane_caps(help: &str) -> ScannerCaps {
+    // "75|150|300|600dpi" or "50..1200dpi (in steps of 1)"
+    let res = sane_option(help, "--resolution").unwrap_or_default();
+    let res = res.split("dpi").next().unwrap_or_default();
+    let dpi = match res.split_once("..") {
+        Some((min, max)) => dpi_between(min.trim().parse().unwrap_or(0), max.trim().parse().unwrap_or(0)),
+        None => res.split('|').filter_map(|d| d.trim().parse().ok()).filter(|d| SCAN_DPI.contains(d)).collect(),
+    };
+    ScannerCaps { dpi, feeder: adf_source(help, false).is_some(), duplex: adf_source(help, true).is_some() }
 }
 
 /// Stops running tools, their children first (e.g. LibreOffice's soffice.bin) so none are left orphaned.
@@ -771,12 +792,18 @@ fn duplex_is_read_from_the_queue_options() {
 
 #[test]
 fn the_feeder_source_comes_from_scanimage() {
-    let help = "Options:\n    --mode=Color|Gray [Color]\n    --source=Auto|ADF Front|ADF Back|Flatbed [Auto]\n";
-    assert_eq!(adf_source(help).as_deref(), Some("ADF Front"));
+    let help = "Options:\n    --mode Color|Gray [Color]\n    --source Auto|ADF Front|ADF Back|Flatbed [Auto]\n";
+    assert_eq!(adf_source(help, false).as_deref(), Some("ADF Front"));
     // other names backends use, and scanners with no feeder
-    assert_eq!(adf_source("    --source=Flatbed|Automatic Document Feeder [Flatbed]").as_deref(), Some("Automatic Document Feeder"));
-    assert_eq!(adf_source("    --source=Flatbed|Transparency Adapter [Flatbed]"), None);
-    assert_eq!(adf_source("Options:\n    --mode=Color|Gray"), None);
+    assert_eq!(adf_source("    --source Flatbed|Automatic Document Feeder [Flatbed]", false).as_deref(), Some("Automatic Document Feeder"));
+    assert_eq!(adf_source("    --source=Flatbed|Transparency Adapter [Flatbed]", false), None);
+    assert_eq!(adf_source("Options:\n    --mode Color|Gray", false), None);
+    // a feeder that reads both sides, and what scanimage says of resolutions
+    let caps = sane_caps("    --resolution 75|150|300|600|1200dpi [150]\n    --source Flatbed|ADF|ADF Duplex [Flatbed]\n");
+    assert_eq!(caps, ScannerCaps { dpi: vec![150, 300, 600], feeder: true, duplex: true });
+    assert_eq!(adf_source("    --source Flatbed|ADF|ADF Duplex [Flatbed]", true).as_deref(), Some("ADF Duplex"));
+    let caps = sane_caps("    --resolution 1..300dpi (in steps of 1) [50]\n    --source Flatbed [Flatbed]\n");
+    assert_eq!(caps, ScannerCaps { dpi: vec![150, 300], feeder: false, duplex: false });
 }
 
 #[test]

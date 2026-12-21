@@ -878,8 +878,76 @@ impl PrinterState {
 
 pub const SCAN_MODES: [&str; 2] = ["Color", "Gray"];
 pub const SCAN_DPI: [u32; 3] = [150, 300, 600];
-/// What a scanner reads from: the glass, or the document feeder.
-pub const SCAN_SOURCES: [&str; 2] = ["Flatbed", "Feeder"];
+/// What a scanner reads from: the glass, the document feeder, or the feeder reading both sides.
+pub const SCAN_SOURCES: [&str; 3] = ["Flatbed", "Feeder", "Duplex"];
+
+/// What a scanner can do, as far as it says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScannerCaps {
+    /// The SCAN_DPI it scans at; empty when it does not say.
+    pub dpi: Vec<u32>,
+    pub feeder: bool,
+    /// Its feeder reads both sides of each sheet.
+    pub duplex: bool,
+}
+
+impl ScannerCaps {
+    /// A scanner that does not say: everything but both-sided feeding is offered.
+    pub fn unknown() -> ScannerCaps {
+        ScannerCaps { dpi: Vec::new(), feeder: true, duplex: false }
+    }
+
+    pub fn offers_dpi(&self, dpi: u32) -> bool {
+        self.dpi.is_empty() || self.dpi.contains(&dpi)
+    }
+
+    pub fn offers_source(&self, source: &str) -> bool {
+        match source {
+            "Feeder" => self.feeder,
+            "Duplex" => self.duplex,
+            _ => true,
+        }
+    }
+}
+
+/// The SCAN_DPI between two resolutions.
+pub fn dpi_between(min: u32, max: u32) -> Vec<u32> {
+    SCAN_DPI.into_iter().filter(|d| (min..=max).contains(d)).collect()
+}
+
+/// Asks the scanner what it can do (eSCL ScannerCapabilities, SANE's option list, or Windows'
+/// scanner API); None when it does not answer.
+pub fn scanner_caps(device: &str) -> Option<ScannerCaps> {
+    if device == "dummy" {
+        return Some(ScannerCaps { dpi: SCAN_DPI.to_vec(), feeder: true, duplex: true });
+    }
+    if device.starts_with("file:") {
+        return Some(ScannerCaps { dpi: SCAN_DPI.to_vec(), feeder: false, duplex: false });
+    }
+    match device.strip_prefix("escl:") {
+        Some(url) => Some(escl_caps(minreq::get(format!("{url}/ScannerCapabilities")).with_timeout(3).send().ok()?.as_str().ok()?)),
+        None => local_scanner_caps(device),
+    }
+}
+
+/// eSCL ScannerCapabilities: the resolutions of the glass and the feeder, and whether the
+/// feeder reads both sides.
+fn escl_caps(xml: &str) -> ScannerCaps {
+    let numbers = |tag: &str| -> Vec<u32> {
+        xml.split(&format!("<scan:{tag}>")).skip(1).filter_map(|s| s.split('<').next()?.trim().parse().ok()).collect()
+    };
+    let mut dpi: Vec<u32> = numbers("XResolution").into_iter().filter(|d| SCAN_DPI.contains(d)).collect();
+    // or a range: <scan:XResolutionRange><scan:Min>75</scan:Min><scan:Max>1200</scan:Max>...
+    if let Some(range) = xml.split("<scan:XResolutionRange>").nth(1).and_then(|r| r.split("</scan:XResolutionRange>").next()) {
+        let get = |tag: &str| range.split(&format!("<scan:{tag}>")).nth(1)?.split('<').next()?.trim().parse::<u32>().ok();
+        if let (Some(min), Some(max)) = (get("Min"), get("Max")) {
+            dpi.extend(dpi_between(min, max));
+        }
+    }
+    dpi.sort_unstable();
+    dpi.dedup();
+    ScannerCaps { dpi, feeder: xml.contains("<scan:Adf>") || xml.contains("<scan:Adf "), duplex: xml.contains("<scan:AdfDuplexInputCaps>") }
+}
 /// Save formats: one PDF, one PDF with a text layer (OCR), or one PNG per page.
 pub const SCAN_FORMATS: [&str; 3] = ["PDF", "OCR", "PNG"];
 
@@ -925,7 +993,7 @@ pub fn scan(device: &str, mode: &str, dpi: u32, out: &str, source: &str) -> Resu
     }
     if let Some(page) = device.strip_prefix("file:") {
         // the fake scanner has no feeder; refusing beats looping on it forever
-        if source == "Feeder" {
+        if source != "Flatbed" {
             return Err("The test scanner has no document feeder".into());
         }
         return fake_scan(page, mode, dpi, out);
@@ -1022,8 +1090,9 @@ fn escl_scan(url: &str, mode: &str, dpi: u32, paper: &str, out: &str, source: &s
 /// eSCL single-page or multi-page feeder scan within one `ScanJob`.
 fn escl_scan_pages(url: &str, mode: &str, dpi: u32, paper: &str, source: &str, stack: bool, mut out_for: impl FnMut(usize) -> String) -> Result<Vec<String>, String> {
     let color = if mode == "Gray" { "Grayscale8" } else { "RGB24" };
-    // eSCL's own name for the glass, ours for the feeder
-    let source = if source == "Feeder" { "Feeder" } else { "Platen" };
+    // eSCL's own name for the glass, ours for the feeder; both sides is the feeder too
+    let duplex = if source == "Duplex" { "\n<scan:Duplex>true</scan:Duplex>" } else { "" };
+    let source = if source == "Flatbed" { "Platen" } else { "Feeder" };
     let (w, h) = escl_size(paper);
     let settings = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1031,7 +1100,7 @@ fn escl_scan_pages(url: &str, mode: &str, dpi: u32, paper: &str, source: &str, s
 <pwg:Version>2.0</pwg:Version>
 <scan:Intent>Document</scan:Intent>
 <pwg:ScanRegions><pwg:ScanRegion><pwg:Height>{h}</pwg:Height><pwg:Width>{w}</pwg:Width><pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset><pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits></pwg:ScanRegion></pwg:ScanRegions>
-<pwg:InputSource>{source}</pwg:InputSource>
+<pwg:InputSource>{source}</pwg:InputSource>{duplex}
 <scan:ColorMode>{color}</scan:ColorMode>
 <scan:XResolution>{dpi}</scan:XResolution>
 <scan:YResolution>{dpi}</scan:YResolution>
@@ -1640,6 +1709,26 @@ fn page_counts_follow_the_file() {
     std::fs::copy("test/one-page.pdf", &pdf).unwrap();
     assert_eq!(page_count(&pdf_str), Some(1));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn scanner_capabilities_from_escl() {
+    let xml = r#"<scan:ScannerCapabilities><pwg:MakeAndModel>HP Smart Tank</pwg:MakeAndModel>
+<scan:Platen><scan:PlatenInputCaps><scan:SettingProfiles><scan:SettingProfile><scan:SupportedResolutions><scan:DiscreteResolutions>
+<scan:DiscreteResolution><scan:XResolution>75</scan:XResolution><scan:YResolution>75</scan:YResolution></scan:DiscreteResolution>
+<scan:DiscreteResolution><scan:XResolution>300</scan:XResolution><scan:YResolution>300</scan:YResolution></scan:DiscreteResolution>
+<scan:DiscreteResolution><scan:XResolution>600</scan:XResolution><scan:YResolution>600</scan:YResolution></scan:DiscreteResolution>
+</scan:DiscreteResolutions></scan:SupportedResolutions></scan:SettingProfile></scan:SettingProfiles></scan:PlatenInputCaps></scan:Platen>
+</scan:ScannerCapabilities>"#;
+    assert_eq!(escl_caps(xml), ScannerCaps { dpi: vec![300, 600], feeder: false, duplex: false });
+    let adf = xml.replace("</scan:ScannerCapabilities>", "<scan:Adf><scan:AdfSimplexInputCaps/><scan:AdfDuplexInputCaps></scan:AdfDuplexInputCaps></scan:Adf></scan:ScannerCapabilities>");
+    let caps = escl_caps(&adf);
+    assert!(caps.feeder && caps.duplex && caps.offers_source("Duplex") && !caps.offers_dpi(150));
+    let range = "<scan:XResolutionRange><scan:Min>100</scan:Min><scan:Max>300</scan:Max></scan:XResolutionRange>";
+    assert_eq!(escl_caps(range).dpi, [150, 300]);
+    // a scanner that does not say offers everything but both sides
+    let unknown = ScannerCaps::unknown();
+    assert!(unknown.offers_dpi(600) && unknown.offers_source("Feeder") && !unknown.offers_source("Duplex"));
 }
 
 #[test]

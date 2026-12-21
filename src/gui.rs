@@ -601,6 +601,9 @@ struct GuiApp {
     loading: Option<mpsc::Receiver<Done>>,
     state: Option<(String, PrinterState)>,
     checking: Option<mpsc::Receiver<Done>>,
+    /// What the selected scanner can do, and the question while it is asked.
+    scan_caps: Option<(String, ScannerCaps)>,
+    asking_scanner: Option<mpsc::Receiver<Done>>,
     polling: Option<mpsc::Receiver<Done>>,
     checked: Instant,
     printer: usize,
@@ -1146,6 +1149,8 @@ impl GuiApp {
             loading: None,
             state: None,
             checking: None,
+            scan_caps: None,
+            asking_scanner: None,
             polling: None,
             checked: Instant::now() - Duration::from_secs(30),
             printer: 0,
@@ -1458,6 +1463,29 @@ impl GuiApp {
         }
     }
 
+    /// Asks the selected scanner what it can do, once for each scanner.
+    fn check_scanner(&mut self) {
+        let Some(device) = self.scanners.as_ref().and_then(|s| s.get(self.scanner)).map(|(d, _)| d.clone()) else {
+            return;
+        };
+        if self.asking_scanner.is_some() || self.scan_caps.as_ref().is_some_and(|(d, _)| *d == device) {
+            return;
+        }
+        self.asking_scanner = Some(task(move || {
+            let caps = scanner_caps(&device).unwrap_or_else(ScannerCaps::unknown);
+            Box::new(move |app: &mut GuiApp| app.scan_caps = Some((device, caps)))
+        }));
+    }
+
+    /// What the selected scanner can do, as far as it is known.
+    fn scanner_caps(&self) -> ScannerCaps {
+        let device = self.scanners.as_ref().and_then(|s| s.get(self.scanner)).map(|(d, _)| d);
+        self.scan_caps
+            .as_ref()
+            .filter(|(d, _)| Some(d) == device)
+            .map_or_else(ScannerCaps::unknown, |(_, c)| c.clone())
+    }
+
     /// What the selected printer takes, as far as it is known.
     fn caps(&self) -> PrinterState {
         self.state
@@ -1576,7 +1604,7 @@ impl GuiApp {
             },
             Tab::Scan => {
                 let kept = self.scans.iter().filter(|p| p.keep).count();
-                let feeder = self.scan_source == 1;
+                let feeder = self.scan_source != 0;
                 match self.focused_row {
                     S_SCANNER if self.scanners.as_ref().is_some_and(Vec::is_empty) => {
                         first_sentence(t().no_scanner_yet).into()
@@ -2322,7 +2350,7 @@ impl GuiApp {
             PAPERS[self.paper],
         );
         let source = SCAN_SOURCES[self.scan_source];
-        let stack = source == "Feeder" && retake.is_none();
+        let stack = source != "Flatbed" && retake.is_none();
         self.scanning = true;
         sound::play(Sound::Scan);
         self.spawn(fill(t().scanning, &[("n", &n)]), move || {
@@ -2640,6 +2668,11 @@ impl GuiApp {
             self.polling = None;
             done(self);
         }
+        if let Some(done) = self.asking_scanner.as_ref().and_then(finished) {
+            self.asking_scanner = None;
+            done(self);
+        }
+        self.check_scanner();
         // Printer state check every 20 seconds
         if !self.dummy
             && let Some(queue_name) = self.printers.get(self.printer).cloned()
@@ -3834,8 +3867,10 @@ impl GuiApp {
 
         // 1: Source
         self.form_row(ui, p, S_SOURCE, t.scan_labels[1], |app, ui, hop| {
+            let caps = app.scanner_caps();
+            let ok = |i: usize| caps.offers_source(SCAN_SOURCES[i]);
             let mut idx = app.scan_source;
-            if segmented(ui, p, &mut idx, &t.scan_sources, hop) {
+            if choose(ui, p, "source", &mut idx, &t.scan_sources, ok, hop) {
                 app.scan_source = idx;
                 app.hop(S_SOURCE);
             }
@@ -3852,8 +3887,10 @@ impl GuiApp {
 
         // 3: Resolution
         self.form_row(ui, p, S_DPI, t.scan_labels[3], |app, ui, hop| {
+            let caps = app.scanner_caps();
+            let ok = |i: usize| caps.offers_dpi(SCAN_DPI[i]);
             let mut idx = app.scan_dpi;
-            if segmented(ui, p, &mut idx, &["150 dpi", "300 dpi", "600 dpi"], hop) {
+            if choose(ui, p, "dpi", &mut idx, &["150 dpi", "300 dpi", "600 dpi"], ok, hop) {
                 app.scan_dpi = idx;
                 app.hop(S_DPI);
             }
@@ -5079,20 +5116,19 @@ impl GuiApp {
                         ui.add_space(2.0);
                         let mut changed = false;
 
+                        let caps = self.scanner_caps();
                         changed |= draw_row(ui, t.scan_labels[1], &mut |ui| {
-                            segmented(ui, p, &mut self.scan_source, &t.scan_sources, false)
+                            let ok = |i: usize| caps.offers_source(SCAN_SOURCES[i]);
+                            let src = &mut self.scan_source;
+                            choose(ui, p, "quick_source", src, &t.scan_sources, ok, false)
                         });
                         changed |= draw_row(ui, t.scan_labels[2], &mut |ui| {
                             segmented(ui, p, &mut self.scan_mode, &t.scan_modes, false)
                         });
                         changed |= draw_row(ui, t.scan_labels[3], &mut |ui| {
-                            segmented(
-                                ui,
-                                p,
-                                &mut self.scan_dpi,
-                                &["150 dpi", "300 dpi", "600 dpi"],
-                                false,
-                            )
+                            let ok = |i: usize| caps.offers_dpi(SCAN_DPI[i]);
+                            let dpi = ["150 dpi", "300 dpi", "600 dpi"];
+                            choose(ui, p, "quick_dpi", &mut self.scan_dpi, &dpi, ok, false)
                         });
                         changed |= draw_row(ui, t.scan_labels[4], &mut |ui| {
                             segmented(

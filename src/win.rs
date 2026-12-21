@@ -651,6 +651,20 @@ pub fn local_scanners() -> Vec<(String, String)> {
     find().unwrap_or_default()
 }
 
+/// What a scanner can do, from Windows' scanner API: its glass's resolutions and whether it
+/// has a feeder.
+pub fn local_scanner_caps(device: &str) -> Option<ScannerCaps> {
+    let id = device.strip_prefix("wia:")?;
+    let caps = || -> windows::core::Result<ScannerCaps> {
+        let scanner = ImageScanner::FromIdAsync(&HSTRING::from(id))?.join()?;
+        let feeder = scanner.IsScanSourceSupported(ImageScannerScanSource::Feeder)?;
+        let glass = scanner.FlatbedConfiguration()?;
+        let (min, max) = (glass.MinResolution()?.DpiX, glass.MaxResolution()?.DpiX);
+        Ok(ScannerCaps { dpi: dpi_between(min as u32, max as u32), feeder, duplex: false })
+    };
+    caps().ok()
+}
+
 /// Scans one page from the glass or the document feeder with Windows' scanner API into `out`.
 pub fn scan_local(device: &str, mode: &str, dpi: u32, out: &str, source: &str) -> Result<(), String> {
     let id = device.strip_prefix("wia:").ok_or(format!("Unknown scanner {device}"))?;
@@ -660,7 +674,8 @@ pub fn scan_local(device: &str, mode: &str, dpi: u32, out: &str, source: &str) -
         let scanner = ImageScanner::FromIdAsync(&HSTRING::from(id))?.join()?;
         let folder = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(dir.as_os_str()))?.join()?;
         // the glass and the feeder are configured apart (and typed apart in Rust)
-        let result = if source == "Feeder" {
+        // ponytail: both sides through Windows' scanner API is not offered (see local_scanner_caps)
+        let result = if source != "Flatbed" {
             let feeder = scanner.FeederConfiguration()?;
             feeder.SetColorMode(if mode == "Gray" { ImageScannerColorMode::Grayscale } else { ImageScannerColorMode::Color })?;
             feeder.SetDesiredResolution(ImageScannerResolution { DpiX: dpi as f32, DpiY: dpi as f32 })?;
