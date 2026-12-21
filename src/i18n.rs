@@ -2213,6 +2213,8 @@ pub struct Extra {
     pub hit_and_run_chat: &'static str,
     pub hit_and_run_wait: &'static str,
     pub quit_printing: &'static str,
+    pub k_undo: &'static str,
+    pub page_restored: &'static str,
 }
 
 pub fn extra() -> &'static Extra {
@@ -2244,6 +2246,8 @@ const EXTRA: [Extra; 10] = [
         hit_and_run_chat: "Hit & Run: prints fronts, waits 20s for you to flip the stack, then prints backs automatically.",
         hit_and_run_wait: "Printing back side in {s}s",
         quit_printing: "Printing isn't finished: quitting now cancels it.",
+        k_undo: "undo",
+        page_restored: "Page {n} restored.",
     },
     // zh
     Extra {
@@ -2269,6 +2273,8 @@ const EXTRA: [Extra; 10] = [
         hit_and_run_chat: "Hit & Run：先打印正面，等待 20 秒让你翻面放好纸后自动打印背面。",
         hit_and_run_wait: "{s} 秒后打印背面",
         quit_printing: "打印尚未完成：现在退出会取消打印。",
+        k_undo: "撤销",
+        page_restored: "第 {n} 页已恢复。",
     },
     // hi
     Extra {
@@ -2294,6 +2300,8 @@ const EXTRA: [Extra; 10] = [
         hit_and_run_chat: "Hit & Run: पहले सामने छापेगा, फिर गड्डी पलटने के लिए 20 सेकंड रुककर अपने आप पीछे छापेगा।",
         hit_and_run_wait: "{s} सेकंड में पीछे की छपाई",
         quit_printing: "छपाई अभी पूरी नहीं हुई: अभी बाहर निकलने पर यह रद्द हो जाएगी।",
+        k_undo: "पूर्ववत",
+        page_restored: "पेज {n} वापस लाया गया।",
     },
     // es
     Extra {
@@ -2319,6 +2327,8 @@ const EXTRA: [Extra; 10] = [
         hit_and_run_chat: "Hit & Run: imprime las delanteras, espera 20 s para dar la vuelta al montón e imprime los dorsos sola.",
         hit_and_run_wait: "Imprimiendo dorsos en {s} s",
         quit_printing: "La impresión no ha terminado: si sales ahora, se cancela.",
+        k_undo: "deshacer",
+        page_restored: "Página {n} recuperada.",
     },
     // ar
     Extra {
@@ -2344,6 +2354,8 @@ const EXTRA: [Extra; 10] = [
         hit_and_run_chat: "Hit & Run: يطبع الوجه الأول، ثم ينتظر 20 ثانية لتقلب الرزمة ويطبع الوجه الخلفي تلقائياً.",
         hit_and_run_wait: "طباعة الوجه الخلفي خلال {s} ث",
         quit_printing: "لم تنتهِ الطباعة بعد: الخروج الآن يلغيها.",
+        k_undo: "تراجع",
+        page_restored: "استُعيدت الصفحة {n}.",
     },
     // fr
     Extra {
@@ -2369,6 +2381,8 @@ const EXTRA: [Extra; 10] = [
         hit_and_run_chat: "Hit & Run : imprime les rectos, attend 20 s pour retourner la pile, puis imprime les versos automatiquement.",
         hit_and_run_wait: "Impression du verso dans {s} s",
         quit_printing: "L'impression n'est pas terminée : quitter maintenant l'annule.",
+        k_undo: "annuler",
+        page_restored: "Page {n} restaurée.",
     },
     // bn
     Extra {
@@ -2394,6 +2408,8 @@ const EXTRA: [Extra; 10] = [
         hit_and_run_chat: "Hit & Run: সামনের দিক ছাপিয়ে পাতা উল্টানোর জন্য ২০ সেকেন্ড অপেক্ষা করে নিজেই পেছনের দিক ছাপাবে।",
         hit_and_run_wait: "{s} সেকেন্ডে পেছনের দিক ছাপানো হবে",
         quit_printing: "ছাপা এখনও শেষ হয়নি: এখন বের হলে তা বাতিল হবে।",
+        k_undo: "পূর্বাবস্থা",
+        page_restored: "পেজ {n} ফেরানো হয়েছে।",
     },
     // pt
     Extra {
@@ -2419,6 +2435,8 @@ const EXTRA: [Extra; 10] = [
         hit_and_run_chat: "Hit & Run: imprime as frentes, espera 20 s para virar a pilha e imprime os versos sozinha.",
         hit_and_run_wait: "Imprimindo versos em {s} s",
         quit_printing: "A impressão ainda não terminou: sair agora a cancela.",
+        k_undo: "desfazer",
+        page_restored: "Página {n} recuperada.",
     },
     // ru
     Extra {
@@ -2444,6 +2462,8 @@ const EXTRA: [Extra; 10] = [
         hit_and_run_chat: "Hit & Run: печатает лицевые, ждёт 20 с, пока вы перевернёте стопку, и сама печатает обороты.",
         hit_and_run_wait: "Печать оборота через {s} с",
         quit_printing: "Печать ещё не закончена: выход сейчас её отменит.",
+        k_undo: "отменить",
+        page_restored: "Страница {n} восстановлена.",
     },
     // id
     Extra {
@@ -2469,6 +2489,8 @@ const EXTRA: [Extra; 10] = [
         hit_and_run_chat: "Hit & Run: cetak sisi depan, tunggu 20 dtk untuk membalik tumpukan, lalu cetak sisi belakang otomatis.",
         hit_and_run_wait: "Mencetak sisi belakang dalam {s} dtk",
         quit_printing: "Pencetakan belum selesai: keluar sekarang akan membatalkannya.",
+        k_undo: "urungkan",
+        page_restored: "Halaman {n} dipulihkan.",
     },
 ];
 

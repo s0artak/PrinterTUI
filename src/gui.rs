@@ -640,6 +640,8 @@ struct GuiApp {
     save_as: String,
     scans: Vec<ScannedPage>,
     discarded: Vec<ScannedPage>,
+    /// The last page deleted and where it was, for undo; its files stay until the next delete.
+    deleted: Option<(usize, ScannedPage)>,
     cur: usize,
     busy: Option<(String, mpsc::Receiver<Done>)>,
     scanning: bool,
@@ -1182,6 +1184,7 @@ impl GuiApp {
             save_as: String::new(),
             scans: Vec::new(),
             discarded: Vec::new(),
+            deleted: None,
             cur: 0,
             busy: None,
             scanning: false,
@@ -2525,6 +2528,7 @@ impl GuiApp {
     }
 
     fn discard_scans(&mut self) {
+        self.forget_deleted();
         let old: Vec<String> = self
             .discarded
             .drain(..)
@@ -2551,13 +2555,31 @@ impl GuiApp {
             return;
         }
         let i = self.cur.min(self.scans.len() - 1);
-        let removed = self.scans.remove(i);
-        if !self.discarded.iter().any(|p| p.orig == removed.orig) {
-            clean_scan_files(&[removed.orig]);
-        }
+        self.forget_deleted();
+        self.deleted = Some((i, self.scans.remove(i)));
         self.cur = i.min(self.scans.len().saturating_sub(1));
         self.status = fill(t().page_deleted, &[("n", &(i + 1))]);
         sound::play(Sound::Blip);
+    }
+
+    /// Drops the page kept for undo, and its files unless it is among the discarded ones.
+    fn forget_deleted(&mut self) {
+        if let Some((_, page)) = self.deleted.take()
+            && !self.discarded.iter().any(|p| p.orig == page.orig)
+        {
+            clean_scan_files(&[page.orig]);
+        }
+    }
+
+    /// Puts the last deleted page back where it was.
+    fn undo_delete(&mut self) {
+        if let Some((i, page)) = self.deleted.take() {
+            let i = i.min(self.scans.len());
+            self.scans.insert(i, page);
+            self.cur = i;
+            self.status = fill(extra().page_restored, &[("n", &(i + 1))]);
+            sound::play(Sound::Blip);
+        }
     }
 
     fn step_preview(&mut self, fwd: bool) {
@@ -2873,6 +2895,9 @@ impl GuiApp {
             }
             if typing {
                 return;
+            }
+            if i.modifiers.command && i.key_pressed(Key::Z) && self.tab == Tab::Scan {
+                self.undo_delete();
             }
             for ev in &i.events {
                 let egui::Event::Text(text) = ev else { continue };
@@ -4790,7 +4815,14 @@ impl GuiApp {
                         if primary_btn(ui, p, t.btn_scan, self.busy.is_none()).clicked() {
                             trigger_scan = true;
                         }
-                        if !self.discarded.is_empty() {
+                        if self.deleted.is_some() {
+                            ui.add_space(8.0);
+                            if accent_outline_btn(ui, p, &format!("← {}", extra().k_undo), true)
+                                .clicked()
+                            {
+                                self.undo_delete();
+                            }
+                        } else if !self.discarded.is_empty() {
                             ui.add_space(8.0);
                             if accent_outline_btn(ui, p, &format!("← {}", t.loaded_last), true)
                                 .clicked()
@@ -4900,6 +4932,9 @@ impl GuiApp {
                     .corner_radius(CornerRadius::same(6));
                 if ui.add_sized([0.0, 26.0], del_btn).clicked() {
                     self.delete_current_scan();
+                }
+                if self.deleted.is_some() && subtle_btn(ui, p, extra().k_undo).clicked() {
+                    self.undo_delete();
                 }
             });
             if resp.response.hovered() {
@@ -6065,6 +6100,29 @@ mod tests {
         app.quitting = true;
         let out = ctx.run(close(), |ctx| app.render_ui(ctx));
         assert!(!cancelled(&out));
+    }
+
+    #[test]
+    fn gui_deleted_scan_comes_back() {
+        let page = |name: &str| ScannedPage {
+            orig: name.into(),
+            file: name.into(),
+            rot: 0,
+            filter: 0,
+            keep: false,
+            image: ColorImage::example(),
+            texture: None,
+        };
+        let mut app = GuiApp::new_state(true, String::new(), true);
+        app.scans = vec![page("a"), page("b"), page("c")];
+        app.cur = 1;
+        app.delete_current_scan();
+        assert_eq!(app.scans.len(), 2);
+        app.undo_delete();
+        let names: Vec<&str> = app.scans.iter().map(|p| p.orig.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        assert_eq!(app.cur, 1);
+        assert!(app.deleted.is_none());
     }
 
     #[test]

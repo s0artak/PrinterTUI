@@ -210,6 +210,8 @@ struct App {
     scans: Vec<ScannedPage>,
     /// The pages of the last Discard, brought back with `u` while none are left.
     discarded: Vec<ScannedPage>,
+    /// The last page deleted and where it was, for `u`; its files stay until the next delete.
+    deleted: Option<(usize, ScannedPage)>,
     /// Page shown in the preview and edited by the Page row.
     cur: usize,
     /// Slow work (scanning, converting, discovery) runs in a thread so the UI keeps drawing.
@@ -361,6 +363,7 @@ fn new_app(scan: bool, file: String, dummy: bool) -> App {
         save_as: String::new(),
         scans: Vec::new(),
         discarded: Vec::new(),
+        deleted: None,
         cur: 0,
         busy: None,
         scanning: false,
@@ -724,6 +727,7 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
                         }
                     }
                     // bring back the pages the last Discard put away
+                    KeyCode::Char('u') if app.tab == Tab::Scan && app.deleted.is_some() => app.undo_delete(),
                     KeyCode::Char('u') if app.tab == Tab::Scan && app.scans.is_empty() && !app.discarded.is_empty() => {
                         app.scans = std::mem::take(&mut app.discarded);
                         app.cur = app.scans.len() - 1;
@@ -2056,12 +2060,10 @@ impl App {
                 return true;
             }
             'd' if dd => {
-                let removed = self.scans.remove(i);
-                if !self.discarded.iter().any(|p| p.orig == removed.orig) {
-                    clean_scan_files(&[removed.orig]);
-                }
+                self.forget_deleted();
+                self.deleted = Some((i, self.scans.remove(i)));
                 self.cur = i.min(self.scans.len().saturating_sub(1));
-                self.status = fill(t().page_deleted, &[("n", &(i + 1))]);
+                self.status = format!("{}  [u] {}", fill(t().page_deleted, &[("n", &(i + 1))]), extra().k_undo);
                 return true;
             }
             'd' => return true, // wait for the second d
@@ -2118,6 +2120,25 @@ impl App {
         });
     }
 
+    /// Drops the page kept for undo, and its files unless it is among the discarded ones.
+    fn forget_deleted(&mut self) {
+        if let Some((_, page)) = self.deleted.take()
+            && !self.discarded.iter().any(|p| p.orig == page.orig)
+        {
+            clean_scan_files(&[page.orig]);
+        }
+    }
+
+    /// Puts the last deleted page back where it was.
+    fn undo_delete(&mut self) {
+        if let Some((i, page)) = self.deleted.take() {
+            let i = i.min(self.scans.len());
+            self.scans.insert(i, page);
+            self.cur = i;
+            self.status = fill(extra().page_restored, &[("n", &(i + 1))]);
+        }
+    }
+
     fn scan_enter(&mut self) {
         match self.sel {
             0 => self.find_scanners(true),
@@ -2125,6 +2146,7 @@ impl App {
             SAVE => self.save_scans(),
             COPY => self.copy(),
             DISCARD => {
+                self.forget_deleted();
                 // kept, not dropped: `u` brings them back while none are left; any older discarded batch is cleaned
                 let old: Vec<String> = self
                     .discarded
