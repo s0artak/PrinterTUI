@@ -2522,7 +2522,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     let build_number = env!("PRINTERTUI_BUILD_NUMBER");
     let build_date = env!("PRINTERTUI_BUILD_DATE");
     let build_label = format!("Build #{build_number} · {build_date}");
-    let build_width = width(&build_label).min(help.width as usize) as u16;
+    // the keys first: the build only shows where it fits beside them
+    let keys_width: usize = chips.iter().map(|c| width(&c.content)).sum();
+    let build_width = if keys_width + 1 + width(&build_label) <= help.width as usize { width(&build_label) as u16 } else { 0 };
     let [keys_area, build_area] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(build_width)]).areas(help);
     f.render_widget(Line::from(chips), keys_area);
@@ -2879,6 +2881,19 @@ fn kitty_placeholders_stay_intact_around_flip_popup() {
                 assert_eq!(buf[(x, y)].symbol(), format!("\u{10EEEE}{}{}", dias[row as usize], dias[col as usize]));
             }
         }
+    }
+}
+
+#[test]
+fn narrow_footer_keeps_the_keys_over_the_build() {
+    let mut app = new_app(false, String::new(), true);
+    for (cols, build) in [(125, false), (220, true)] {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, 30)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let footer: String = (0..cols).map(|x| buf[(x, 29)].symbol()).collect();
+        assert!(footer.contains(t().k_quit), "{footer}");
+        assert_eq!(footer.contains("Build #"), build, "{footer}");
     }
 }
 
