@@ -31,8 +31,18 @@ pub fn system_language() -> String {
 
 /// Printer of each job id seen, since winspool needs the printer to look a job up.
 static JOB_PRINTER: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+/// Jobs seen cancelled (7) or failed (8): the spooler drops them, and a job gone from it
+/// otherwise counts as printed.
+static ENDED: Mutex<Vec<(u32, i32)>> = Mutex::new(Vec::new());
 /// PDFium C library is not re-entrant across concurrent threads (preview + print).
 static PDFIUM_LOCK: Mutex<()> = Mutex::new(());
+
+fn ended(id: u32, state: i32) {
+    let mut ended = ENDED.lock().unwrap();
+    if !ended.iter().any(|(j, _)| *j == id) {
+        ended.push((id, state));
+    }
+}
 
 fn remember(id: u32, printer: &str) {
     JOB_PRINTER.lock().unwrap().get_or_insert_default().insert(id, printer.to_string());
@@ -471,10 +481,11 @@ pub fn job_active(id: &str) -> bool {
 /// A job's state as IPP numbers it (5 printing, 7 cancelled, 8 error, 9 done) and pages printed so far.
 pub fn job_progress(id: &str) -> (i32, u32) {
     let Some((id, printer)) = printer_of(id) else { return (9, 0) };
+    let gone = || ENDED.lock().unwrap().iter().find(|(j, _)| *j == id).map_or(9, |(_, s)| *s);
     with_printer(&printer, |h| {
         let (buf, _) = enum_buffer(|b, need, _| unsafe { GetJobW(h, id, 1, b, need).as_bool() });
         if buf.is_empty() {
-            return (9, 0);
+            return (gone(), 0);
         }
         let j = unsafe { &*(buf.as_ptr() as *const JOB_INFO_1W) };
         let state = if j.Status & (JOB_STATUS_DELETING | JOB_STATUS_DELETED) != 0 {
@@ -486,9 +497,12 @@ pub fn job_progress(id: &str) -> (i32, u32) {
         } else {
             5
         };
+        if state == 7 || state == 8 {
+            ended(id, state);
+        }
         (state, j.PagesPrinted)
     })
-    .unwrap_or((9, 0))
+    .unwrap_or_else(|_| (gone(), 0))
 }
 
 /// Unfinished jobs on all printers as (job id, "file  (owner, printer, pages)") for the queue popup.
@@ -511,7 +525,11 @@ pub fn queue() -> Vec<(String, String)> {
 pub fn cancel_job(id: &str) -> Result<(), String> {
     let (id, printer) = printer_of(id).ok_or(format!("Unknown job {id}"))?;
     let ok = with_printer(&printer, |h| unsafe { SetJobW(h, id, 0, None, JOB_CONTROL_DELETE) }.as_bool())?;
-    if ok { Ok(()) } else { Err(format!("Could not cancel job {id}")) }
+    if !ok {
+        return Err(format!("Could not cancel job {id}"));
+    }
+    ended(id, 7);
+    Ok(())
 }
 
 /// IPP printers announced on the network (mDNS `_ipp._tcp`) that are not installed yet,
