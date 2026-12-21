@@ -241,6 +241,8 @@ struct App {
     act: Act,
     /// Jobs being printed, as (job id, sheet sides, sides printed so far).
     printing: Vec<(String, u32, u32)>,
+    /// q or Esc was pressed once while printing: the next one quits.
+    quit_armed: bool,
     mode: Mode,
 }
 
@@ -378,6 +380,7 @@ fn new_app(scan: bool, file: String, dummy: bool) -> App {
         heard: String::new(),
         act: Act::Idle,
         printing: Vec::new(),
+        quit_armed: false,
         mode: Mode::Main,
     };
     if dummy {
@@ -693,6 +696,7 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
             {
                 pending = Some(c);
             }
+            let quit_armed = std::mem::take(&mut app.quit_armed);
             match &mut app.mode {
                 Mode::Main => match k.code {
                     KeyCode::Char('?') => app.open_doctor(),
@@ -724,6 +728,11 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
                         app.status = t().loaded_last.into();
                     }
                     KeyCode::Char(c) if app.tab == Tab::Scan && app.sel == PAGE && !app.scans.is_empty() && app.page_key(c, dd) => {}
+                    // quitting cancels the prints still running, so it takes a second press then
+                    KeyCode::Esc | KeyCode::Char('q') if !app.printing.is_empty() && !quit_armed => {
+                        app.quit_armed = true;
+                        app.status = format!("{}  [q] {}", extra().quit_printing, t().k_quit);
+                    }
                     KeyCode::Esc | KeyCode::Char('q') => return Ok(()),
                     KeyCode::Up | KeyCode::Char('k') => app.sel = app.sel.checked_sub(1).unwrap_or(app.last()),
                     KeyCode::Down | KeyCode::Char('j') => app.sel = (app.sel + 1) % (app.last() + 1),

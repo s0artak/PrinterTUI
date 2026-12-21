@@ -557,6 +557,8 @@ enum Modal {
     /// The manual double-sided dialog: the stack is out, flip it (the print is `GuiApp::flip`).
     Flip,
     Doctor(String),
+    /// Closing the window would cancel the prints still running.
+    Quit,
 }
 
 /// A manual double-sided print waiting for its back side. It is kept apart from the dialogs,
@@ -639,6 +641,8 @@ struct GuiApp {
     printing: Vec<(String, u32, u32)>,
     modal: Modal,
     flip: Option<Flip>,
+    /// The person chose to quit while printing: let the window close.
+    quitting: bool,
     intl_fonts_loaded: bool,
     text_focused: bool,
 }
@@ -1177,6 +1181,7 @@ impl GuiApp {
             printing: Vec::new(),
             modal: Modal::None,
             flip: None,
+            quitting: false,
             intl_fonts_loaded: false,
             text_focused: false,
         };
@@ -2976,6 +2981,14 @@ impl GuiApp {
         }
         self.apply_theme(ctx, false);
         self.poll_background();
+        // closing cancels the prints still running (stop_all), so it asks first
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quitting
+            && (!self.printing.is_empty() || self.flip.is_some())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.modal = Modal::Quit;
+        }
         self.handle_shortcuts(ctx);
         self.text_focused = false;
         let p = self.palette(ctx);
@@ -5097,10 +5110,12 @@ impl GuiApp {
             Modal::AddPrinter { .. } => gui_title(t().add_title),
             Modal::Flip => gui_title(t().duplex_title),
             Modal::Doctor(_) => gui_title(extra().doctor_title),
+            Modal::Quit => "PrinterTUI".into(),
             Modal::None => String::new(),
         };
 
         let mut close = false;
+        let mut quit = false;
         let mut submit_back = false;
         let mut apply_pages: Option<String> = None;
         let mut cancel_job_id: Option<(String, String)> = None;
@@ -5118,7 +5133,7 @@ impl GuiApp {
             Modal::Flip => 600.0,
             Modal::Queue(_) | Modal::AddPrinter { .. } | Modal::Doctor(_) => 540.0,
             Modal::Pages(_) => 440.0,
-            Modal::None => 400.0,
+            Modal::Quit | Modal::None => 400.0,
         };
         egui::Window::new(RichText::new(title).color(p.accent).strong().size(14.5))
             .collapsible(false)
@@ -5441,6 +5456,20 @@ impl GuiApp {
                         });
                     });
                 }
+                Modal::Quit => {
+                    ui.label(RichText::new(extra().quit_printing).color(p.text).size(13.0));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if subtle_btn(ui, p, t().k_cancel).clicked() {
+                            close = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary_btn(ui, p, t().k_quit, true).clicked() {
+                                quit = true;
+                            }
+                        });
+                    });
+                }
                 Modal::None => {}
             }
             });
@@ -5450,6 +5479,10 @@ impl GuiApp {
                 self.flip_front_cancelled();
             }
             self.modal = Modal::None;
+        }
+        if quit {
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if submit_back {
             self.submit_back_side();
@@ -5943,6 +5976,33 @@ mod tests {
         poll_now(&mut app);
         assert_eq!(app.dummy_next_job, sent + 1);
         assert!(app.flip.is_none());
+    }
+
+    #[test]
+    fn gui_asks_before_closing_while_printing() {
+        let close = || {
+            let mut raw = egui::RawInput::default();
+            let root = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            root.events.push(egui::ViewportEvent::Close);
+            raw
+        };
+        let cancelled = |out: &egui::FullOutput| {
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose))
+        };
+        let ctx = egui::Context::default();
+        let mut app = GuiApp::new_state(false, String::new(), true);
+        let out = ctx.run(close(), |ctx| app.render_ui(ctx));
+        assert!(!cancelled(&out));
+        app.duplex = true;
+        app.duplex_batch(vec!["test/fisica_3paginas.pdf".into()], 0, String::new(), true).unwrap();
+        let out = ctx.run(close(), |ctx| app.render_ui(ctx));
+        assert!(cancelled(&out));
+        assert!(matches!(app.modal, Modal::Quit));
+        app.quitting = true;
+        let out = ctx.run(close(), |ctx| app.render_ui(ctx));
+        assert!(!cancelled(&out));
     }
 
     #[test]
