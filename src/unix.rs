@@ -477,15 +477,30 @@ function run(argv) {
   return out.join('\n');
 }"#;
 
-/// macOS: a photo in a format only the system reads (iPhone's HEIC, HEIF, AVIF, WebP, TIFF...)
-/// as a JPEG, converted by sips; None for other files.
+/// A photo in a format the built-in decoder cannot read (iPhone's HEIC, HEIF, AVIF...) as a JPEG:
+/// converted by sips on macOS, and on Linux by libheif, ImageMagick or libvips, whichever is there;
+/// None for other files.
 pub fn photo_to_jpeg(file: &str) -> Option<Result<String, String>> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
     let ext = std::path::Path::new(file).extension()?.to_string_lossy().to_lowercase();
     if !matches!(ext.as_str(), "heic" | "heif" | "hif" | "avif" | "webp" | "tif" | "tiff" | "gif" | "bmp") {
         return None;
+    }
+    if !cfg!(target_os = "macos") {
+        return Some(work_dir(file).and_then(|dir| {
+            let out = dir.join("photo.jpg").to_string_lossy().into_owned();
+            let tools: [(&str, &[&str]); 5] = [
+                ("heif-dec", &[file, &out]),
+                ("heif-convert", &[file, &out]),
+                ("magick", &[file, &out]),
+                ("convert", &[file, &out]),
+                ("vips", &["copy", file, &out]),
+            ];
+            if tools.into_iter().any(|(tool, args)| run(tool, args).and_then(|_| image_size(&out)).is_ok()) {
+                Ok(out)
+            } else {
+                Err(format!("{file}: to print this photo, install libheif (heif-dec) or ImageMagick"))
+            }
+        }));
     }
     Some(work_dir(file).and_then(|dir| {
         // sips can leave an empty file behind (seen on virtual Macs), so the result is checked,

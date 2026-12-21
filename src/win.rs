@@ -11,10 +11,10 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::Properties::DEVPROPTYPE;
 use windows::Win32::Foundation::{DEVPROPKEY, POINT};
 use windows::Devices::Scanners::{ImageScanner, ImageScannerColorMode, ImageScannerFormat, ImageScannerResolution, ImageScannerScanSource};
-use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, BitmapTransform, ColorManagementMode, ExifOrientationMode, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Storage::StorageFolder;
+use windows::Storage::{FileAccessMode, StorageFile, StorageFolder};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Printing::*;
 use windows::Win32::Storage::Xps::{AbortDoc, DC_DUPLEX, DC_MEDIATYPENAMES, DC_MEDIATYPES, DC_PAPERS, DC_PAPERSIZE, DeviceCapabilitiesW, EndDoc, EndPage, StartDocW, StartPage, DOCINFOW, PRINTER_DEVICE_CAPABILITIES};
@@ -413,50 +413,55 @@ fn print_pdf(job: &Job, output: Option<&str>) -> Result<u32, String> {
     res
 }
 
-/// One sheet side: its pages in a grid, each rendered at up to 300 dpi and scaled proportionally to its cell.
+/// Pixels in one band of a page: 64 MB of BGRA.
+const BAND_PIXELS: Pixels = 16 << 20;
+
+/// One sheet side: its pages in a grid, each drawn at the printer's own resolution and fitted to its cell.
 fn draw_sheet(hdc: HDC, doc: &PdfDocument, sheet: &[u32], job: &Job) -> Result<(), String> {
     let cap = |i| unsafe { GetDeviceCaps(Some(hdc), i) };
-    let (width, height, dpi) = (cap(HORZRES), cap(VERTRES), cap(LOGPIXELSX).max(72));
+    let (width, height) = (cap(HORZRES), cap(VERTRES));
     let (cols, rows) = grid(job.per_sheet);
     // the sheet itself is landscape for 2 and 6 per sheet (see print_pdf), so the grid transposes
     let (cols, rows) = if matches!(job.per_sheet, 2 | 6) { (rows, cols) } else { (cols, rows) };
     let (cols, rows) = (cols as i32, rows as i32);
     let (cell_w, cell_h) = (width / cols, height / rows);
-    // rendering at the printer's full resolution would need hundreds of MB per page
-    let scale = (300.0 / dpi as f32).min(1.0);
     if unsafe { StartPage(hdc) } <= 0 {
         return Err("The printer stopped accepting pages".into());
     }
-    unsafe { SetStretchBltMode(hdc, HALFTONE) };
     for (k, &n) in sheet.iter().enumerate() {
-        let page = doc.pages().get((n - 1) as PdfPageIndex).map_err(|e| format!("page {n}: {e}"))?;
+        let err = |e: PdfiumError| format!("page {n}: {e}");
+        let page = doc.pages().get((n - 1) as PdfPageIndex).map_err(err)?;
         let (pw, ph) = (page.width().value, page.height().value);
-        let fit = ((cell_w as f32 * scale) / pw.max(1.0)).min((cell_h as f32 * scale) / ph.max(1.0));
+        let fit = (cell_w as f32 / pw.max(1.0)).min(cell_h as f32 / ph.max(1.0));
         let (tw, th) = ((pw * fit).round().max(1.0) as Pixels, (ph * fit).round().max(1.0) as Pixels);
-        let config = PdfRenderConfig::new()
-            .set_fixed_size(tw, th)
-            .set_format(PdfBitmapFormat::BGRA)
-            .use_grayscale_rendering(!job.color)
-            .render_form_data(true);
-        let bitmap = page.render_with_config(&config).map_err(|e| format!("page {n}: {e}"))?;
-        let (bw, bh) = (bitmap.width(), bitmap.height());
-        let (dw, dh) = ((bw as f32 / scale) as i32, (bh as f32 / scale) as i32);
         let (col, row) = (k as i32 % cols, k as i32 / cols);
-        let (x, y) = (col * cell_w + (cell_w - dw) / 2, row * cell_h + (cell_h - dh) / 2);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: bw,
-                biHeight: -bh, // top-down rows, as pdfium writes them
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+        let (x, y) = (col * cell_w + (cell_w - tw) / 2, row * cell_h + (cell_h - th) / 2);
+        // a whole page at 600 dpi or more would need hundreds of MB, so it goes down in bands
+        let band = (BAND_PIXELS / tw).clamp(1, th);
+        for top in (0..th).step_by(band as usize) {
+            let rows = band.min(th - top);
+            let mut bitmap = PdfBitmap::empty(tw, rows, PdfBitmapFormat::BGRA).map_err(err)?;
+            let config = PdfRenderConfig::new()
+                .set_fixed_size(tw, th)
+                .set_origin(0, -top)
+                .use_grayscale_rendering(!job.color)
+                .render_form_data(true);
+            page.render_into_bitmap_with_config(&mut bitmap, &config).map_err(err)?;
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: tw,
+                    biHeight: -rows, // top-down rows, as pdfium writes them
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let pixels = bitmap.as_raw_bytes();
-        unsafe { StretchDIBits(hdc, x, y, dw, dh, 0, 0, bw, bh, Some(pixels.as_ptr().cast()), &bmi, DIB_RGB_COLORS, SRCCOPY) };
+            };
+            let pixels = bitmap.as_raw_bytes();
+            unsafe { StretchDIBits(hdc, x, y + top, tw, rows, 0, 0, tw, rows, Some(pixels.as_ptr().cast()), &bmi, DIB_RGB_COLORS, SRCCOPY) };
+        }
     }
     if unsafe { EndPage(hdc) } <= 0 {
         return Err("The printer stopped accepting pages".into());
@@ -501,9 +506,37 @@ pub fn printer_state(queue: &str) -> PrinterState {
     state
 }
 
-/// Photos in other formats than JPEG and PNG are not converted on Windows.
-pub fn photo_to_jpeg(_file: &str) -> Option<Result<String, String>> {
-    None
+/// An iPhone photo (HEIC, HEIF, AVIF) as a JPEG, decoded by Windows itself; None for other files.
+pub fn photo_to_jpeg(file: &str) -> Option<Result<String, String>> {
+    let ext = std::path::Path::new(file).extension()?.to_string_lossy().to_lowercase();
+    if !matches!(ext.as_str(), "heic" | "heif" | "hif" | "avif") {
+        return None;
+    }
+    Some(work_dir(file).and_then(|dir| {
+        let path = std::path::absolute(file).map_err(|e| format!("{file}: {e}"))?;
+        let decode = || -> windows::core::Result<(u32, u32, Vec<u8>)> {
+            let stream = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))?.join()?.OpenAsync(FileAccessMode::Read)?.join()?;
+            let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
+            let pixels = decoder
+                .GetPixelDataTransformedAsync(
+                    BitmapPixelFormat::Rgba8,
+                    BitmapAlphaMode::Ignore,
+                    &BitmapTransform::new()?,
+                    ExifOrientationMode::RespectExifOrientation,
+                    ColorManagementMode::ColorManageToSRgb,
+                )?
+                .join()?
+                .DetachPixelData()?;
+            Ok((decoder.OrientedPixelWidth()?, decoder.OrientedPixelHeight()?, pixels.to_vec()))
+        };
+        let (w, h, pixels) = decode().map_err(|_| {
+            format!("{file}: Windows needs 'HEIF Image Extensions' and 'HEVC Video Extensions' from the Microsoft Store to open this photo")
+        })?;
+        let img = image::RgbaImage::from_raw(w, h, pixels).ok_or_else(|| format!("{file}: Windows returned a damaged image"))?;
+        let out = dir.join("photo.jpg");
+        image::DynamicImage::ImageRgba8(img).to_rgb8().save(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        Ok(out.to_string_lossy().into_owned())
+    }))
 }
 
 /// One page of a PDF as a PNG for the preview, drawn by pdfium.

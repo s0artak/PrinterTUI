@@ -1732,6 +1732,19 @@ fn scanner_capabilities_from_escl() {
 }
 
 #[test]
+fn an_iphone_photo_prints_or_says_what_to_install() {
+    // test/photo.heic: 64x48, made with heif-enc; never handed to LibreOffice
+    match printable("test/photo.heic", 100, "A4") {
+        Ok(pdf) => assert_eq!(page_count(&pdf), Some(1)),
+        Err(e) => {
+            #[cfg(target_os = "linux")]
+            assert!(run("heif-dec", &["--version"]).is_err(), "{e}");
+            assert!(e.contains("photo"), "{e}");
+        }
+    }
+}
+
+#[test]
 fn a_pdf_with_a_password_says_so() {
     // test/locked.pdf: password "secret"
     let start = std::time::Instant::now();
