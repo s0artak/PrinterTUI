@@ -403,6 +403,8 @@ fn print_pdf(job: &Job, output: Option<&str>) -> Result<u32, String> {
         Err(format!("{}: the printer refused the job", job.printer))
     } else {
         remember(id as u32, &job.printer);
+        // the spooler reuses ids: this job is not the cancelled one that had it before
+        ENDED.lock().unwrap().retain(|(j, _)| *j != id as u32);
         let res = order.iter().try_for_each(|sheet| draw_sheet(hdc, &doc, sheet, job));
         unsafe {
             if res.is_ok() { EndDoc(hdc) } else { AbortDoc(hdc) };
@@ -513,6 +515,10 @@ pub fn photo_to_jpeg(file: &str) -> Option<Result<String, String>> {
         return None;
     }
     Some(work_dir(file).and_then(|dir| {
+        let out = dir.join("photo.jpg");
+        if out.is_file() {
+            return Ok(out.to_string_lossy().into_owned());
+        }
         let path = std::path::absolute(file).map_err(|e| format!("{file}: {e}"))?;
         let decode = || -> windows::core::Result<(u32, u32, Vec<u8>)> {
             let stream = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))?.join()?.OpenAsync(FileAccessMode::Read)?.join()?;
@@ -533,8 +539,10 @@ pub fn photo_to_jpeg(file: &str) -> Option<Result<String, String>> {
             format!("{file}: Windows needs 'HEIF Image Extensions' and 'HEVC Video Extensions' from the Microsoft Store to open this photo")
         })?;
         let img = image::RgbaImage::from_raw(w, h, pixels).ok_or_else(|| format!("{file}: Windows returned a damaged image"))?;
-        let out = dir.join("photo.jpg");
-        image::DynamicImage::ImageRgba8(img).to_rgb8().save(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        // whole or not at all: the preview and a print can be converting it together
+        let mut data = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img).to_rgb8().write_to(&mut data, ImageFormat::Jpeg).map_err(|e| format!("{}: {e}", out.display()))?;
+        write_atomic(&out, data.get_ref())?;
         Ok(out.to_string_lossy().into_owned())
     }))
 }
@@ -757,7 +765,7 @@ pub fn timestamp() -> String {
 
 /// Searchable PDF with Windows' built-in OCR in the user's profile languages, laid invisibly
 /// over the pages (the app's language does not pick the engine: Windows has no per-language one).
-pub fn ocr_pdf(pages: &[String], out: &str, dpi: u32, _lang: &str) -> Result<Vec<String>, String> {
+pub fn ocr_pdf(pages: &[String], out: &str, dpi: &[u32], _lang: &str) -> Result<Vec<String>, String> {
     let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| {
         "Searchable PDF needs a Windows OCR language: Settings > Time & language > Language, add your language with 'Optical character recognition'".to_string()
     })?;
@@ -805,7 +813,7 @@ fn prints_to_microsoft_print_to_pdf() {
     let (img, src, out) = (dir.join("page"), dir.join("in.pdf"), dir.join("out.pdf"));
     image::GrayImage::from_pixel(600, 800, image::Luma([80])).save_with_format(&img, image::ImageFormat::Png).unwrap();
     let img = img.to_string_lossy().into_owned();
-    std::fs::write(&src, images_to_pdf(&[img.clone(), img.clone(), img.clone(), img], 100, &[]).unwrap()).unwrap();
+    std::fs::write(&src, images_to_pdf(&[img.clone(), img.clone(), img.clone(), img], &[100], &[]).unwrap()).unwrap();
     let job = Job {
         printer: PRINTER.into(), file: src.to_string_lossy().into_owned(), color: false, sides: false, paper: "A4",
         pages: Some("1-4".into()), reverse: true, copies: 1, collate: true, per_sheet: 2, quality: 4,
@@ -845,7 +853,7 @@ fn renders_a_preview_page() {
     std::fs::create_dir_all(&dir).unwrap();
     let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
     image::RgbImage::from_pixel(200, 100, image::Rgb([0, 0, 0])).save(p("black.png")).unwrap();
-    std::fs::write(p("in.pdf"), images_to_pdf(&[p("black.png")], 100, &[]).unwrap()).unwrap();
+    std::fs::write(p("in.pdf"), images_to_pdf(&[p("black.png")], &[100], &[]).unwrap()).unwrap();
     // scaled to half: the page stays white at the corner and black in the middle
     render_page(&scale_pdf(&p("in.pdf"), 50).unwrap(), 1, &p("page.png")).unwrap();
     let img = image::open(p("page.png")).unwrap().to_luma8();

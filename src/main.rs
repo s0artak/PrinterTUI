@@ -83,6 +83,8 @@ struct ScannedPage {
     orig: String,
     /// The original, or the edited copy once `rot` / `filter` are applied.
     file: String,
+    /// What it was scanned at, whatever the Resolution row says by the time it is saved.
+    dpi: u32,
     rot: u16,
     filter: usize,
     keep: bool,
@@ -297,7 +299,7 @@ pub fn main() -> std::io::Result<()> {
             if let Some(entry) = paths.last() {
                 let path = entry.path().to_string_lossy().into_owned();
                 if let Ok(thumb) = thumbnail(&path) {
-                    app.scans.push(ScannedPage { orig: path.clone(), file: path, rot: 0, filter: 0, keep: true, thumb });
+                    app.scans.push(ScannedPage { orig: path.clone(), file: path, dpi: SCAN_DPI[app.scan_dpi], rot: 0, filter: 0, keep: true, thumb });
                     app.status = t().loaded_last.into();
                 }
             }
@@ -1593,8 +1595,10 @@ impl App {
     /// The files that printed, most recent first, for the File row's h/l.
     fn remember(&mut self, files: &[String]) {
         for f in files.iter().rev() {
-            self.recent.retain(|r| r != f);
-            self.recent.insert(0, f.clone());
+            // the full path, so it is found again when the app starts in another folder
+            let f = std::path::absolute(f).map_or_else(|_| f.clone(), |p| p.to_string_lossy().into_owned());
+            self.recent.retain(|r| *r != f);
+            self.recent.insert(0, f);
         }
         self.recent.truncate(RECENT);
     }
@@ -2238,7 +2242,7 @@ impl App {
                         let m = pages.len();
                         let mut pages = pages
                             .into_iter()
-                            .map(|(path, thumb)| ScannedPage { orig: path.clone(), file: path, rot: 0, filter: 0, keep: true, thumb });
+                            .map(|(path, thumb)| ScannedPage { orig: path.clone(), file: path, dpi, rot: 0, filter: 0, keep: true, thumb });
                         // the page to retake may have been moved or deleted meanwhile
                         if let Some(i) = retake.and_then(|o| app.scans.iter().position(|p| p.orig == o)) {
                             if let Some(page) = pages.next() {
@@ -2280,7 +2284,7 @@ impl App {
         if self.scans.is_empty() {
             return self.scan_page(true, None);
         }
-        let files: Vec<String> = self.scans.iter().filter(|p| p.keep).map(|p| p.file.clone()).collect();
+        let (files, dpi): (Vec<String>, Vec<u32>) = self.scans.iter().filter(|p| p.keep).map(|p| (p.file.clone(), p.dpi)).unzip();
         if files.is_empty() {
             return self.status = failed(t().no_pages_copy);
         }
@@ -2288,9 +2292,9 @@ impl App {
             return self.status = t().edit_running.into();
         }
         let pdf = temp_base().join("scan").join("copy.pdf");
-        let (dpi, scale, paper) = (SCAN_DPI[self.scan_dpi], SCALES[self.scale], PAPERS[self.paper]);
+        let (scale, paper) = (SCALES[self.scale], PAPERS[self.paper]);
         self.spawn(t().printing_copy, move || {
-            let res = images_to_pdf(&files, dpi, &[])
+            let res = images_to_pdf(&files, &dpi, &[])
                 .and_then(|data| {
                     if let Some(parent) = pdf.parent() {
                         let _ = std::fs::create_dir_all(parent);
@@ -2306,7 +2310,7 @@ impl App {
     }
 
     fn save_scans(&mut self) {
-        let files: Vec<String> = self.scans.iter().filter(|p| p.keep).map(|p| p.file.clone()).collect();
+        let (files, dpi): (Vec<String>, Vec<u32>) = self.scans.iter().filter(|p| p.keep).map(|p| (p.file.clone(), p.dpi)).unzip();
         if files.is_empty() {
             return self.status = failed(t().no_pages_save);
         }
@@ -2316,11 +2320,11 @@ impl App {
         let origs: Vec<String> = self.scans.iter().map(|p| p.orig.clone()).collect();
         let out = expand_home(self.save_as.trim());
         let out = out.trim_end_matches(".pdf").trim_end_matches(".png").to_string();
-        let (format, dpi) = (SCAN_FORMATS[self.scan_format], SCAN_DPI[self.scan_dpi]);
+        let format = SCAN_FORMATS[self.scan_format];
         // the searchable PDF reads in the app's language
         let lang = t().code;
         self.spawn(t().saving, move || {
-            let res = save_scans(&files, &out, format, dpi, lang);
+            let res = save_scans(&files, &out, format, &dpi, lang);
             Box::new(move |app: &mut App| {
                 app.status = match res {
                     Ok(written) => {
@@ -2768,7 +2772,7 @@ fn duplex_pads_odd_pages_so_all_sheets_reinsert() {
     let img = dir.join("p.png").to_string_lossy().into_owned();
     image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(100, 100, image::Luma([255]))).save_with_format(&img, image::ImageFormat::Png).unwrap();
     let pdf7 = dir.join("doc7.pdf");
-    std::fs::write(&pdf7, images_to_pdf(&vec![img; 7], 100, &[]).unwrap()).unwrap();
+    std::fs::write(&pdf7, images_to_pdf(&vec![img; 7], &[100], &[]).unwrap()).unwrap();
     let pdf7_str = pdf7.to_string_lossy().into_owned();
 
     let mut app = new_app(false, pdf7_str.clone(), true);
@@ -2844,8 +2848,8 @@ fn multi_file_range_validated_before_any_job_sends() {
         .unwrap();
     let pdf5 = dir.join("five.pdf");
     let pdf2 = dir.join("two.pdf");
-    std::fs::write(&pdf5, images_to_pdf(&vec![img.clone(); 5], 100, &[]).unwrap()).unwrap();
-    std::fs::write(&pdf2, images_to_pdf(&vec![img; 2], 100, &[]).unwrap()).unwrap();
+    std::fs::write(&pdf5, images_to_pdf(&vec![img.clone(); 5], &[100], &[]).unwrap()).unwrap();
+    std::fs::write(&pdf2, images_to_pdf(&vec![img; 2], &[100], &[]).unwrap()).unwrap();
 
     let mut app = new_app(false, String::new(), true);
     app.pages = "1-4".into();
@@ -2889,11 +2893,11 @@ fn dummy_scan_and_copy_end_to_end() {
     assert_eq!(app.scanners.as_ref().map(Vec::len), Some(1));
     for p in &adf {
         let thumb = thumbnail(p).unwrap();
-        app.scans.push(ScannedPage { orig: p.clone(), file: p.clone(), rot: 0, filter: 0, keep: true, thumb });
+        app.scans.push(ScannedPage { orig: p.clone(), file: p.clone(), dpi: 150, rot: 0, filter: 0, keep: true, thumb });
     }
     app.pages = "1".into(); // Print tab range must not truncate Scan tab photocopy
     let copy_pdf = dir.join("copy.pdf");
-    std::fs::write(&copy_pdf, images_to_pdf(&adf, 150, &[]).unwrap()).unwrap();
+    std::fs::write(&copy_pdf, images_to_pdf(&adf, &[150], &[]).unwrap()).unwrap();
     app.send_pdfs(vec![copy_pdf.to_string_lossy().into_owned()], false).unwrap();
     assert_eq!(app.dummy_jobs.len(), 1);
     assert_eq!(app.dummy_jobs[0].sides, 3);

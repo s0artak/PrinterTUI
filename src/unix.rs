@@ -495,7 +495,13 @@ pub fn photo_to_jpeg(file: &str) -> Option<Result<String, String>> {
     }
     if !cfg!(target_os = "macos") {
         return Some(work_dir(file).and_then(|dir| {
-            let out = dir.join("photo.jpg").to_string_lossy().into_owned();
+            let done = dir.join("photo.jpg");
+            if done.is_file() {
+                return Ok(done.to_string_lossy().into_owned());
+            }
+            // written aside, so the preview and a print converting it together never read half a photo
+            let tmp = unique_tmp(&done, "jpg");
+            let out = tmp.to_string_lossy().into_owned();
             let tools: [(&str, &[&str]); 5] = [
                 ("heif-dec", &[file, &out]),
                 ("heif-convert", &[file, &out]),
@@ -504,8 +510,10 @@ pub fn photo_to_jpeg(file: &str) -> Option<Result<String, String>> {
                 ("vips", &["copy", file, &out]),
             ];
             if tools.into_iter().any(|(tool, args)| run(tool, args).and_then(|_| image_size(&out)).is_ok()) {
-                Ok(out)
+                std::fs::rename(&tmp, &done).map_err(|e| format!("{}: {e}", done.display()))?;
+                Ok(done.to_string_lossy().into_owned())
             } else {
+                let _ = std::fs::remove_file(&tmp);
                 Err(format!("{file}: to print this photo, install libheif (heif-dec) or ImageMagick"))
             }
         }));
@@ -635,6 +643,25 @@ pub fn local_scanners() -> Vec<(String, String)> {
 }
 
 pub fn scan_local(device: &str, mode: &str, dpi: u32, out: &str, source: &str) -> Result<(), String> {
+    scanimage(device, mode, dpi, source, &["-o", out])
+}
+
+/// Scans the whole stack in the feeder, both sides with "Duplex"; `out_for(i)` is each page's path.
+pub fn scan_stack(device: &str, mode: &str, dpi: u32, source: &str, mut out_for: impl FnMut(usize) -> String) -> Result<Vec<String>, String> {
+    let first = out_for(0);
+    // scanimage numbers the files itself, from a printf pattern
+    let res = scanimage(device, mode, dpi, source, &[&format!("--batch={}.batch%d", first.replace('%', "%%"))]);
+    let mut pages = Vec::new();
+    while std::fs::exists(format!("{first}.batch{}", pages.len() + 1)).unwrap_or(false) {
+        let path = out_for(pages.len());
+        std::fs::rename(format!("{first}.batch{}", pages.len() + 1), &path).map_err(|e| format!("{path}: {e}"))?;
+        pages.push(path);
+    }
+    // pages read before a jam are kept
+    if pages.is_empty() { Err(res.err().unwrap_or_else(|| "The document feeder is empty".into())) } else { Ok(pages) }
+}
+
+fn scanimage(device: &str, mode: &str, dpi: u32, source: &str, output: &[&str]) -> Result<(), String> {
     let dpi = dpi.to_string();
     let mut args: Vec<String> =
         vec!["-d".into(), device.into(), "--mode".into(), mode.into(), "--resolution".into(), dpi];
@@ -645,8 +672,8 @@ pub fn scan_local(device: &str, mode: &str, dpi: u32, out: &str, source: &str) -
         let adf = adf_source(&help, source == "Duplex").ok_or("This scanner has no document feeder")?;
         args.extend(["--source".into(), adf]);
     }
-    args.extend(["--format=png".into(), "-o".into(), out.into()]);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    args.push("--format=png".into());
+    let args: Vec<&str> = args.iter().map(String::as_str).chain(output.iter().copied()).collect();
     run("scanimage", &args).map(drop)
 }
 
@@ -701,7 +728,7 @@ pub fn timestamp() -> String {
 
 /// Searchable PDF: on macOS the system's text recognition (Vision), else tesseract, lays the
 /// recognised text invisibly over each page image. `lang` is the app's language.
-pub fn ocr_pdf(pages: &[String], out: &str, dpi: u32, lang: &str) -> Result<Vec<String>, String> {
+pub fn ocr_pdf(pages: &[String], out: &str, dpi: &[u32], lang: &str) -> Result<Vec<String>, String> {
     #[cfg(target_os = "macos")]
     if let Ok(words) = vision_words(pages) {
         let path = format!("{out}.pdf");
@@ -730,7 +757,8 @@ fn vision_words(pages: &[String]) -> Result<Vec<Vec<Word>>, String> {
     Ok(words)
 }
 
-fn tesseract_pdf(pages: &[String], out: &str, dpi: u32, lang: &str) -> Result<Vec<String>, String> {
+// ponytail: tesseract takes one resolution, so pages scanned at another come out larger or smaller; one run per page if it matters
+fn tesseract_pdf(pages: &[String], out: &str, dpi: &[u32], lang: &str) -> Result<Vec<String>, String> {
     let langs = run("tesseract", &["--list-langs"]).map_err(|_| "Searchable PDF needs tesseract (and tesseract-data-<language>)")?;
     let installed: Vec<&str> = langs.lines().skip(1).filter(|l| *l != "osd").collect();
     let langs = ocr_langs(&installed, lang);
@@ -749,7 +777,7 @@ fn tesseract_pdf(pages: &[String], out: &str, dpi: u32, lang: &str) -> Result<Ve
         .and_then(|jpgs| {
             let list = tmp.join("pages.txt");
             std::fs::write(&list, jpgs.join("\n")).map_err(|e| e.to_string())?;
-            run("tesseract", &[&list.to_string_lossy(), out, "--dpi", &dpi.to_string(), "-l", &langs.join("+"), "pdf"])
+            run("tesseract", &[&list.to_string_lossy(), out, "--dpi", &dpi.first().unwrap_or(&300).to_string(), "-l", &langs.join("+"), "pdf"])
         });
     let _ = std::fs::remove_dir_all(&tmp);
     res.map(|_| vec![format!("{out}.pdf")])
@@ -882,7 +910,7 @@ fn macos_draws_and_reads_pages() {
     // the box is near the top left of the page, where the text is
     let first = words[0].iter().find(|w| w.text.contains("HELLO")).unwrap();
     assert!(first.x < w as f32 / 3.0 && first.y < h as f32 / 5.0, "{} {}", first.x, first.y);
-    let searchable = ocr_pdf(&[png], &dir.join("out").to_string_lossy(), 100, "en").unwrap().remove(0);
+    let searchable = ocr_pdf(&[png], &dir.join("out").to_string_lossy(), &[100], "en").unwrap().remove(0);
     assert_eq!(page_count(&searchable), Some(1));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -966,7 +994,7 @@ fn ocr_pdf_has_text() {
     std::fs::create_dir_all(&dir).unwrap();
     let (img, out) = (dir.join("p.png").to_string_lossy().into_owned(), dir.join("out").to_string_lossy().into_owned());
     run("magick", &["-size", "1200x300", "xc:white", "-pointsize", "72", "-annotate", "+50+180", "Hello printer", &img]).unwrap();
-    let pdf = save_scans(&[img], &out, "OCR", 150, "en").unwrap().remove(0);
+    let pdf = save_scans(&[img], &out, "OCR", &[150], "en").unwrap().remove(0);
     let text = run("pdftotext", &[&pdf, "-"]).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(text.contains("Hello printer"), "{text}");
@@ -979,4 +1007,29 @@ fn the_password_dialog_gets_every_argument_quoted() {
         script,
         r#"do shell script quoted form of "lpadmin" & " " & quoted form of "-p" & " " & quoted form of "a\"b\\c" with administrator privileges"#
     );
+}
+
+/// SANE's own test scanner has a feeder with ten pages.
+#[test]
+fn the_feeder_is_read_in_one_go() {
+    let _one = SPAWNS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("printertui-feeder-%d-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    if std::env::var_os("SANE_CONFIG_DIR").is_none() {
+        // again in a process where SANE has only that scanner: looking for real ones takes seconds
+        std::fs::write(dir.join("dll.conf"), "test\n").unwrap();
+        let out = Command::new(std::env::current_exe().unwrap()).args(["--exact", "unix::the_feeder_is_read_in_one_go"]).env("SANE_CONFIG_DIR", &dir).output().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    if run("scanimage", &["-d", "test", "--help"]).is_err() {
+        return;
+    }
+    let pages = scan_pages("test", "Gray", 150, "A4", "Feeder", true, |i| dir.join(format!("page-{i}")).to_string_lossy().into_owned()).unwrap();
+    assert_eq!(pages.len(), 10);
+    assert!(pages.iter().all(|p| image_size(p).is_ok()));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 10);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

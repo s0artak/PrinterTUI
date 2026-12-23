@@ -193,7 +193,10 @@ pub fn step_to(cur: usize, n: usize, fwd: bool, ok: impl Fn(usize) -> bool) -> u
 pub fn to_pdf(file: &str) -> Result<String, String> {
     let dir = work_dir(file)?;
     let stem = std::path::Path::new(file).file_stem().ok_or("Bad file name")?;
-    let pdf_path = dir.join(stem).with_extension("pdf");
+    // appended, not with_extension: "Report v1.2.docx" becomes "Report v1.2.pdf"
+    let mut pdf_name = stem.to_os_string();
+    pdf_name.push(".pdf");
+    let pdf_path = dir.join(&pdf_name);
     let pdf = pdf_path.to_string_lossy().into_owned();
     let _one = CONVERT.lock().unwrap_or_else(|e| e.into_inner());
     if fresh(file, &pdf_path) && page_count(&pdf).is_some() {
@@ -206,12 +209,12 @@ pub fn to_pdf(file: &str) -> Result<String, String> {
     // own profile, so a running LibreOffice window does not swallow the conversion
     // (a file URL: file:///tmp/... or file:///C:/Users/...)
     let base = temp_base();
-    let profile_path = base.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+    let profile_path = base.to_string_lossy().replace('\\', "/").replace('%', "%25").replace(' ', "%20").replace('#', "%23");
     let profile = format!("-env:UserInstallation=file:///{}/profile", profile_path.trim_start_matches('/'));
     let res = run(&soffice(), &[&profile, "--headless", "--convert-to", "pdf", "--outdir", d, file])
         .map_err(|e| format!("Could not convert {file} to PDF (is libreoffice installed?): {e}"))
         .and_then(|_| {
-            let staged_pdf = stage.join(stem).with_extension("pdf");
+            let staged_pdf = stage.join(&pdf_name);
             let staged_str = staged_pdf.to_string_lossy();
             if page_count(&staged_str).is_none() {
                 return Err(format!("LibreOffice could not convert {file} to PDF"));
@@ -265,11 +268,10 @@ pub fn append_blank_page(file: &str) -> Result<String, String> {
     let pages = doc.get_pages();
     let (&_last_num, &last_page_id) = pages.iter().last().ok_or_else(|| format!("{file}: no pages found"))?;
 
-    let last_dict = doc.get_dictionary(last_page_id).map_err(err)?;
-    let parent_id = last_dict
-        .get(b"Parent")
-        .and_then(Object::as_reference)
-        .map_err(|e| format!("{file}: invalid page parent: {e}"))?;
+    // straight under the root of the page tree, so it is the last page however the tree is nested
+    let count = pages.len() as i64 + 1;
+    let root = doc.catalog().and_then(|c| c.get(b"Pages")).and_then(Object::as_reference).map_err(err)?;
+    let mut kids = doc.get_dictionary(root).and_then(|d| d.get_deref(b"Kids", &doc)).and_then(Object::as_array).map_err(err)?.clone();
 
     let media_box = page_box(&doc, last_page_id).unwrap_or([0.0, 0.0, 595.0, 842.0]);
     let media_box_obj = Object::Array(vec![
@@ -282,30 +284,14 @@ pub fn append_blank_page(file: &str) -> Result<String, String> {
     let contents_id = doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
     let mut page_dict = Dictionary::new();
     page_dict.set("Type", "Page");
-    page_dict.set("Parent", parent_id);
+    page_dict.set("Parent", root);
     page_dict.set("MediaBox", media_box_obj);
     page_dict.set("Contents", contents_id);
     page_dict.set("Resources", Dictionary::new());
-    let new_page_id = doc.add_object(page_dict);
-
-    let parent_dict = doc.get_dictionary_mut(parent_id).map_err(err)?;
-    let kids = parent_dict
-        .get_mut(b"Kids")
-        .and_then(Object::as_array_mut)
-        .map_err(|e| format!("{file}: invalid Kids: {e}"))?;
-    kids.push(new_page_id.into());
-
-    let mut cur = parent_id;
-    loop {
-        let cur_dict = doc.get_dictionary_mut(cur).map_err(err)?;
-        if let Ok(Object::Integer(n)) = cur_dict.get_mut(b"Count") {
-            *n += 1;
-        }
-        match cur_dict.get(b"Parent").and_then(Object::as_reference) {
-            Ok(p) => cur = p,
-            Err(_) => break,
-        }
-    }
+    kids.push(doc.add_object(page_dict).into());
+    let tree = doc.get_dictionary_mut(root).map_err(err)?;
+    tree.set("Kids", kids);
+    tree.set("Count", count);
 
     let out = work_dir(file)?.join("padded-duplex.pdf");
     let mut data = Vec::new();
@@ -362,7 +348,7 @@ fn photo_pdf(file: &str, paper: &str) -> Result<String, String> {
         let (w, h) = { let img = open(file)?; (img.width() as f32, img.height() as f32) };
         let (pw, ph) = paper_inches(paper);
         let dpi = (w / pw).max(h / ph).min((w / ph).max(h / pw)).ceil().max(1.0);
-        write_atomic(&out, &images_to_pdf(&[file.to_string()], dpi as u32, &[])?)?;
+        write_atomic(&out, &images_to_pdf(&[file.to_string()], &[dpi as u32], &[])?)?;
     }
     Ok(out_str)
 }
@@ -370,11 +356,15 @@ fn photo_pdf(file: &str, paper: &str) -> Result<String, String> {
 /// The PDF that gets printed for a file: a photo, a text file or a document converted if it is
 /// not one (only documents need LibreOffice), then scaled.
 pub fn printable(file: &str, percent: u32, paper: &str) -> Result<String, String> {
+    let mut head = [0; 5];
     let pdf = if page_count(file).is_some() {
         file.to_string()
     } else if lopdf::Document::load(file).is_ok_and(|d| d.is_encrypted()) {
         return Err(format!("{file}: the PDF needs a password to open. Save a copy without the password and print that."));
-    } else if image::ImageReader::open(file).and_then(|r| r.with_guessed_format()).is_ok_and(|r| r.format().is_some()) {
+    } else if std::fs::File::open(file).is_ok_and(|mut f| std::io::Read::read_exact(&mut f, &mut head).is_ok()) && head == *b"%PDF-" {
+        // LibreOffice would not read it either, and one that is all text would print as its source
+        return Err(format!("{file}: the PDF is damaged. Open it in a PDF viewer, save a copy and print that."));
+    } else if image::ImageReader::open(file).and_then(|r| r.with_guessed_format()).is_ok_and(|r| r.format().is_some_and(|f| f.reading_enabled())) {
         photo_pdf(file, paper)?
     } else if let Some(jpeg) = photo_to_jpeg(file) {
         // iPhone photos (HEIC) and other image formats the system can read
@@ -398,7 +388,9 @@ fn plain_text(file: &str) -> Option<String> {
     if matches!(ext.as_str(), "html" | "htm" | "xhtml" | "rtf" | "svg" | "xml") || std::fs::metadata(file).ok()?.len() > 20 << 20 {
         return None;
     }
-    String::from_utf8(std::fs::read(file).ok()?).ok().filter(|t| !t.contains('\0'))
+    let text = String::from_utf8(std::fs::read(file).ok()?).ok().filter(|t| !t.contains('\0'))?;
+    // Notepad's byte order mark is not a letter
+    Some(text.trim_start_matches('\u{feff}').to_string())
 }
 
 /// Plain text on pages of the paper in Courier 10 pt, long lines wrapped.
@@ -500,7 +492,11 @@ pub fn sheet_png(pages: &[String], paper: &str, per_sheet: u32, out: &str) -> Re
 }
 
 /// Paths in the File field are separated by ';'.
+// ponytail: a name with ';' in it works alone, not among several files; keep a list instead of a text field if that matters
 pub fn split_files(field: &str) -> Vec<String> {
+    if field.contains(';') && std::path::Path::new(field.trim()).is_file() {
+        return vec![field.trim().to_string()];
+    }
     field.split(';').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect()
 }
 
@@ -1019,6 +1015,11 @@ pub fn scan_pages(device: &str, mode: &str, dpi: u32, paper: &str, source: &str,
     if let Some(url) = device.strip_prefix("escl:") {
         return escl_scan_pages(url, mode, dpi, paper, source, stack, out_for);
     }
+    // one scanimage for the whole stack: each run lets go of the sheet, and with it of its back side
+    #[cfg(unix)]
+    if stack && !device.starts_with("file:") {
+        return scan_stack(device, mode, dpi, source, out_for);
+    }
     let mut pages = Vec::new();
     loop {
         let path = out_for(pages.len());
@@ -1239,6 +1240,20 @@ fn black_and_white(mut g: GrayImage) -> GrayImage {
     g
 }
 
+/// How many color components a JPEG has (4: CMYK, from print shops), from its frame header; None for other files.
+fn jpeg_components(data: &[u8]) -> Option<u8> {
+    let mut i = data.starts_with(&[0xFF, 0xD8]).then_some(2)?;
+    loop {
+        match *data.get(i..i + 4)? {
+            // fill bytes before a marker
+            [0xFF, 0xFF, ..] => i += 1,
+            [0xFF, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF, ..] => return data.get(i + 9).copied(),
+            [0xFF, _, hi, lo] => i += 2 + u16::from_be_bytes([hi, lo]) as usize,
+            _ => return None,
+        }
+    }
+}
+
 /// The page as JPEG for a PDF: (width, height, grayscale, bytes). JPEG scans go in as they are.
 fn jpeg(path: &str) -> Result<(u32, u32, bool, Vec<u8>), String> {
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
@@ -1247,9 +1262,17 @@ fn jpeg(path: &str) -> Result<(u32, u32, bool, Vec<u8>), String> {
     let (w, h) = (img.width(), img.height());
     let gray = matches!(img.color(), ColorType::L8 | ColorType::La8 | ColorType::L16 | ColorType::La16);
     // a JPEG goes in as it is, unless it had to be turned (PDF viewers ignore EXIF)
-    if !turned && data.starts_with(&[0xFF, 0xD8]) && matches!(img.color(), ColorType::L8 | ColorType::Rgb8) {
+    if !turned && jpeg_components(&data).is_some_and(|n| n < 4) && matches!(img.color(), ColorType::L8 | ColorType::Rgb8) {
         return Ok((w, h, gray, data));
     }
+    // JPEG has no transparency: what shows through is the paper, not black
+    let img = if img.color().has_alpha() {
+        let mut paper = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba([255; 4])));
+        image::imageops::overlay(&mut paper, &img.to_rgba8(), 0, 0);
+        paper
+    } else {
+        img
+    };
     let img = if gray { DynamicImage::ImageLuma8(img.to_luma8()) } else { DynamicImage::ImageRgb8(img.to_rgb8()) };
     let mut out = Vec::new();
     JpegEncoder::new_with_quality(&mut out, 85).encode_image(&img).map_err(|e| e.to_string())?;
@@ -1284,9 +1307,9 @@ fn win_ansi(text: &str) -> Vec<u8> {
     text.chars().map(|c| win_ansi_byte(c).unwrap_or(b'?')).collect()
 }
 
-/// One PDF page per image; `dpi` sets the page size (pixels / dpi). `words[i]`, when given, is laid
+/// One PDF page per image; `dpi[i]` (the last one for any page after it) sets its size (pixels / dpi). `words[i]`, when given, is laid
 /// invisibly over page i with a Unicode CID font (`Identity-H` + `/ToUnicode`) so any script can be searched and copied.
-pub fn images_to_pdf(pages: &[String], dpi: u32, words: &[Vec<Word>]) -> Result<Vec<u8>, String> {
+pub fn images_to_pdf(pages: &[String], dpi: &[u32], words: &[Vec<Word>]) -> Result<Vec<u8>, String> {
     let mut pdf = Pdf::new();
     let mut next_id = 1i32;
     let mut alloc = || {
@@ -1310,8 +1333,8 @@ pub fn images_to_pdf(pages: &[String], dpi: u32, words: &[Vec<Word>]) -> Result<
     }
     let font_ids = (!ordered.is_empty()).then(|| (alloc(), alloc(), alloc(), alloc()));
     let mut kids = Vec::new();
-    let pt = 72.0 / dpi as f32;
     for (i, path) in pages.iter().enumerate() {
+        let pt = 72.0 / dpi.get(i).or(dpi.last()).copied().unwrap_or(300) as f32;
         let (page_id, image_id, content_id) = (alloc(), alloc(), alloc());
         let (w, h, gray, data) = jpeg(path)?;
         let (pw, ph) = (w as f32 * pt, h as f32 * pt);
@@ -1417,8 +1440,8 @@ fn free_name(out: &str, format: &str, pages: usize) -> String {
 }
 
 /// Saves scanned pages as one PDF, one searchable PDF (the text read in `lang`), or as
-/// `out.png` / `out-1.png`, `out-2.png`... Returns the written paths.
-pub fn save_scans(pages: &[String], out: &str, format: &str, dpi: u32, lang: &str) -> Result<Vec<String>, String> {
+/// `out.png` / `out-1.png`, `out-2.png`... `dpi` is each page's. Returns the written paths.
+pub fn save_scans(pages: &[String], out: &str, format: &str, dpi: &[u32], lang: &str) -> Result<Vec<String>, String> {
     if let Some(parent) = std::path::Path::new(out).parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
@@ -1563,7 +1586,7 @@ fn pages_to_pdf_and_back() {
     // a color PNG and a gray JPEG, like SANE and eSCL scans (no file extension)
     DynamicImage::ImageRgb8(image::RgbImage::from_pixel(300, 150, image::Rgb([200, 30, 30]))).save_with_format(p("a"), ImageFormat::Png).unwrap();
     DynamicImage::ImageLuma8(GrayImage::from_pixel(150, 300, Luma([90]))).save_with_format(p("b"), ImageFormat::Jpeg).unwrap();
-    let pdf = save_scans(&[p("a"), p("b")], &p("out"), "PDF", 150, "en").unwrap().remove(0);
+    let pdf = save_scans(&[p("a"), p("b")], &p("out"), "PDF", &[150], "en").unwrap().remove(0);
     assert_eq!(page_count(&pdf), Some(2));
     assert_eq!(page_count(&p("a")), None);
 
@@ -1607,7 +1630,7 @@ fn scale_pdf_wraps_every_page() {
     let img = dir.join("p.png").to_string_lossy().into_owned();
     GrayImage::from_pixel(200, 100, Luma([0])).save(&img).unwrap();
     let pdf = dir.join("in.pdf");
-    std::fs::write(&pdf, images_to_pdf(&[img.clone(), img], 100, &[]).unwrap()).unwrap();
+    std::fs::write(&pdf, images_to_pdf(&[img.clone(), img], &[100], &[]).unwrap()).unwrap();
     let out = scale_pdf(&pdf.to_string_lossy(), 50).unwrap();
     let doc = lopdf::Document::load(&out).unwrap();
     assert_eq!(doc.get_pages().len(), 2);
@@ -1857,7 +1880,7 @@ fn searchable_pdf_text_layer() {
         Word { text: "বাংলা".into(), x: 970.0, y: 100.0, w: 160.0, h: 60.0 },
     ];
     let pdf = dir.join("out.pdf");
-    std::fs::write(&pdf, images_to_pdf(&[img], 150, &[words]).unwrap()).unwrap();
+    std::fs::write(&pdf, images_to_pdf(&[img], &[150], &[words]).unwrap()).unwrap();
     assert_eq!(page_count(&pdf.to_string_lossy()), Some(1));
     // pdftotext (poppler) reads every script back, when installed
     if let Ok(text) = run("pdftotext", &["-enc", "UTF-8", &pdf.to_string_lossy(), "-"]) {
@@ -1880,7 +1903,7 @@ fn ipv6_hosts_and_nested_save_folders() {
     let pages = scan_pages("dummy", "Color", 150, "A4", "Feeder", true, |i| dir.join(format!("s-{i}")).to_string_lossy().into_owned()).unwrap();
     assert_eq!(pages.len(), 3);
     let nested_out = dir.join("sub/folder/scan").to_string_lossy().into_owned();
-    let saved = save_scans(&pages, &nested_out, "PDF", 150, "en").unwrap();
+    let saved = save_scans(&pages, &nested_out, "PDF", &[150], "en").unwrap();
     assert_eq!(page_count(&saved[0]), Some(3));
     clean_scan_files(&pages);
     assert!(pages.iter().all(|p| !std::path::Path::new(p).exists()));
@@ -1916,7 +1939,7 @@ fn prepare_duplex_manages_odd_batches() {
     let img = dir.join("p.png").to_string_lossy().into_owned();
     DynamicImage::ImageLuma8(GrayImage::from_pixel(100, 100, Luma([255]))).save_with_format(&img, ImageFormat::Png).unwrap();
     let pdf7 = dir.join("doc7.pdf");
-    std::fs::write(&pdf7, images_to_pdf(&vec![img.clone(); 7], 100, &[]).unwrap()).unwrap();
+    std::fs::write(&pdf7, images_to_pdf(&vec![img.clone(); 7], &[100], &[]).unwrap()).unwrap();
     let pdf7_str = pdf7.to_string_lossy().into_owned();
 
     // 7 pages: odd, should pad with 8th blank page so front and back both have 4 sheets
@@ -1927,7 +1950,7 @@ fn prepare_duplex_manages_odd_batches() {
 
     // 6 pages: even, should NOT pad
     let pdf6 = dir.join("doc6.pdf");
-    std::fs::write(&pdf6, images_to_pdf(&vec![img.clone(); 6], 100, &[]).unwrap()).unwrap();
+    std::fs::write(&pdf6, images_to_pdf(&vec![img.clone(); 6], &[100], &[]).unwrap()).unwrap();
     let (same, front6, back6) = prepare_duplex(&pdf6.to_string_lossy(), 6, &[1, 2, 3, 4, 5, 6], 1).unwrap();
     assert_eq!(front6, vec![1, 3, 5]);
     assert_eq!(back6, vec![2, 4, 6]);
@@ -1941,7 +1964,7 @@ fn prepare_duplex_manages_odd_batches() {
 
     // 5 pages, 2 per sheet: 3 sides, odd -> should pad to 4 sides
     let pdf5 = dir.join("doc5.pdf");
-    std::fs::write(&pdf5, images_to_pdf(&vec![img; 5], 100, &[]).unwrap()).unwrap();
+    std::fs::write(&pdf5, images_to_pdf(&vec![img; 5], &[100], &[]).unwrap()).unwrap();
     let (padded5, front5, back5) = prepare_duplex(&pdf5.to_string_lossy(), 5, &[1, 2, 3, 4, 5], 2).unwrap();
     assert_eq!(front5, vec![1, 2, 5]);
     assert_eq!(back5, vec![3, 4, 6]);
@@ -2009,4 +2032,61 @@ fn concurrent_preview_and_print_prep_never_collide() {
     });
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scans_keep_their_own_size_and_transparency_is_paper() {
+    let dir = std::env::temp_dir().join(format!("printertui-dpi-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    // a see-through page with a solid red bar
+    image::RgbaImage::from_fn(300, 300, |x, _| image::Rgba(if x > 200 { [255, 0, 0, 255] } else { [0; 4] })).save(p("a.png")).unwrap();
+    let jpg = image::load_from_memory(&jpeg(&p("a.png")).unwrap().3).unwrap().to_rgb8();
+    assert!(jpg.get_pixel(50, 50).0.iter().all(|v| *v > 250), "{:?}", jpg.get_pixel(50, 50));
+    assert!(jpg.get_pixel(260, 50)[0] > 240 && jpg.get_pixel(260, 50)[1] < 20);
+    // the same pixels scanned at 150 and 300 dpi: two inches and one
+    std::fs::write(p("out.pdf"), images_to_pdf(&[p("a.png"), p("a.png")], &[150, 300], &[]).unwrap()).unwrap();
+    let doc = lopdf::Document::load(p("out.pdf")).unwrap();
+    let widths: Vec<f64> = doc.page_iter().map(|id| page_box(&doc, id).unwrap()[2]).collect();
+    assert_eq!(widths, [144.0, 72.0]);
+    // CMYK has four components; a comment segment before the frame header is skipped
+    assert_eq!(jpeg_components(&[0xFF, 0xD8, 0xFF, 0xFE, 0, 3, 9, 0xFF, 0xFF, 0xC2, 0, 20, 8, 0, 1, 0, 1, 4]), Some(4));
+    assert_eq!(jpeg_components(&std::fs::read(p("a.png")).unwrap()), None);
+    assert_eq!(jpeg_components(&[0xFF, 0xD8, 0xFF]), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn awkward_files() {
+    #[cfg(unix)]
+    let _one = unix::SPAWNS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("printertui-awkward-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    // a damaged PDF that is all text says so instead of printing its source
+    std::fs::write(p("bad.pdf"), "%PDF-1.4\nnothing here\n").unwrap();
+    assert!(printable(&p("bad.pdf"), 100, "A4").unwrap_err().contains("damaged"));
+    // AVIF is known by its first bytes but not decoded here: the system's tools get to try
+    std::fs::write(p("p.avif"), b"\0\0\0\x20ftypavif\0\0\0\0").unwrap();
+    assert!(printable(&p("p.avif"), 100, "A4").unwrap_err().contains("photo"));
+    std::fs::write(p("bom.txt"), "\u{feff}hola").unwrap();
+    assert_eq!(plain_text(&p("bom.txt")).as_deref(), Some("hola"));
+    // the separator of the File field in a file's name
+    std::fs::write(p("a;b.txt"), "x").unwrap();
+    assert_eq!(split_files(&p("a;b.txt")), [p("a;b.txt")]);
+    assert_eq!(split_files("a.pdf; b.pdf"), ["a.pdf", "b.pdf"]);
+    // a page tree whose list of pages is an object of its own
+    let mut doc = lopdf::Document::load("test/fisica_3paginas.pdf").unwrap();
+    let root = doc.catalog().unwrap().get(b"Pages").unwrap().as_reference().unwrap();
+    let kids = doc.get_dictionary(root).unwrap().get(b"Kids").unwrap().clone();
+    let kids = doc.add_object(kids);
+    doc.get_dictionary_mut(root).unwrap().set("Kids", kids);
+    doc.save(p("tree.pdf")).unwrap();
+    assert_eq!(page_count(&append_blank_page(&p("tree.pdf")).unwrap()), Some(4));
+    // a document with dots in its name, when LibreOffice is there
+    if run(&soffice(), &["--version"]).is_ok() {
+        std::fs::write(p("Report v1.2.html"), "<p>hi</p>").unwrap();
+        assert_eq!(page_count(&printable(&p("Report v1.2.html"), 100, "A4").unwrap()), Some(1));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

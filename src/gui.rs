@@ -562,6 +562,8 @@ struct PrintView {
 struct ScannedPage {
     orig: String,
     file: String,
+    /// What it was scanned at, whatever the Resolution row says by the time it is saved.
+    dpi: u32,
     rot: u16,
     filter: usize,
     keep: bool,
@@ -594,6 +596,8 @@ struct Flip {
     files: Vec<String>,
     next: usize,
     use_range: bool,
+    /// The page range the print started with; the form can change while the stack waits.
+    range: String,
     /// Hit & Run: when the back side prints by itself.
     auto_at: Option<Instant>,
 }
@@ -1087,6 +1091,7 @@ fn prepare_duplex_step_bg(
                 files,
                 next: i,
                 use_range: opts.use_range,
+                range: opts.pages_spec.clone(),
                 auto_at: None,
             }),
             wait_msg,
@@ -1824,8 +1829,10 @@ impl GuiApp {
 
     fn remember(&mut self, files: &[String]) {
         for f in files.iter().rev() {
-            self.recent.retain(|r| r != f);
-            self.recent.insert(0, f.clone());
+            // the full path, so it is found again when the app starts in another folder
+            let f = std::path::absolute(f).map_or_else(|_| f.clone(), |p| p.to_string_lossy().into_owned());
+            self.recent.retain(|r| *r != f);
+            self.recent.insert(0, f);
         }
         self.recent.truncate(RECENT);
     }
@@ -1994,6 +2001,7 @@ impl GuiApp {
                 files,
                 next: i,
                 use_range,
+                range: self.pages.clone(),
                 auto_at: None,
             });
             return Ok(wait);
@@ -2059,19 +2067,21 @@ impl GuiApp {
             files,
             next,
             use_range,
+            range,
             ..
         }) = self.flip.take()
         else {
             return;
         };
         self.close_flip();
-        let template = self.job("", None, false, true);
+        // the files left print like the ones before, on the same printer (which may be gone from the list)
+        let template = back.0.clone();
         let opts = BatchOpts {
-            pages_spec: self.pages.clone(),
-            reverse: self.reverse,
-            reverse_back: self.reverse_back,
-            auto: self.auto_duplex(),
-            duplex: self.duplex,
+            pages_spec: range,
+            reverse: false,
+            reverse_back: back.0.reverse,
+            auto: false,
+            duplex: true,
             use_range,
             dummy: false,
         };
@@ -2390,6 +2400,7 @@ impl GuiApp {
                         let mut pages = pages.into_iter().map(|(path, image)| ScannedPage {
                             orig: path.clone(),
                             file: path,
+                            dpi,
                             rot: 0,
                             filter: 0,
                             keep: true,
@@ -2457,12 +2468,12 @@ impl GuiApp {
         if self.busy.is_some() {
             return;
         }
-        let files: Vec<String> = self
+        let (files, dpi): (Vec<String>, Vec<u32>) = self
             .scans
             .iter()
             .filter(|p| p.keep)
-            .map(|p| p.file.clone())
-            .collect();
+            .map(|p| (p.file.clone(), p.dpi))
+            .unzip();
         if files.is_empty() {
             self.status = failed(t().no_pages_save);
             return;
@@ -2477,10 +2488,10 @@ impl GuiApp {
             .trim_end_matches(".pdf")
             .trim_end_matches(".png")
             .to_string();
-        let (format, dpi) = (SCAN_FORMATS[self.scan_format], SCAN_DPI[self.scan_dpi]);
+        let format = SCAN_FORMATS[self.scan_format];
         let lang = t().code;
         self.spawn(t().saving, move || {
-            let res = save_scans(&files, &out, format, dpi, lang);
+            let res = save_scans(&files, &out, format, &dpi, lang);
             Box::new(move |app: &mut GuiApp| {
                 app.status = match res {
                     Ok(written) => {
@@ -2506,7 +2517,8 @@ impl GuiApp {
     }
 
     fn copy(&mut self) {
-        if self.busy.is_some() {
+        // a copy would take the place of the back side still waiting
+        if self.busy.is_some() || self.flip.is_some() {
             return;
         }
         if self.printers.is_empty() {
@@ -2517,12 +2529,12 @@ impl GuiApp {
             self.scan_page(true, None);
             return;
         }
-        let files: Vec<String> = self
+        let (files, dpi): (Vec<String>, Vec<u32>) = self
             .scans
             .iter()
             .filter(|p| p.keep)
-            .map(|p| p.file.clone())
-            .collect();
+            .map(|p| (p.file.clone(), p.dpi))
+            .unzip();
         if files.is_empty() {
             self.status = failed(t().no_pages_copy);
             return;
@@ -2532,11 +2544,7 @@ impl GuiApp {
             return;
         }
         let pdf = temp_base().join("scan").join("copy.pdf");
-        let (dpi, scale, paper) = (
-            SCAN_DPI[self.scan_dpi],
-            SCALES[self.scale],
-            PAPERS[self.paper],
-        );
+        let (scale, paper) = (SCALES[self.scale], PAPERS[self.paper]);
         let template = self.job("", None, false, true);
         let opts = BatchOpts {
             pages_spec: self.pages.clone(),
@@ -2548,7 +2556,7 @@ impl GuiApp {
             dummy: self.dummy,
         };
         self.spawn(t().printing_copy, move || {
-            let res = images_to_pdf(&files, dpi, &[])
+            let res = images_to_pdf(&files, &dpi, &[])
                 .and_then(|data| {
                     if let Some(parent) = pdf.parent() {
                         let _ = std::fs::create_dir_all(parent);
@@ -2921,17 +2929,18 @@ impl GuiApp {
             self.switch_tab(next);
             return;
         }
-        ctx.input(|i| {
-            if i.modifiers.command && i.key_pressed(Key::O) {
-                let picked = pick_files();
-                if !picked.is_empty() {
-                    self.file = picked.join("; ");
-                    self.tab = Tab::Print;
-                    self.view_file = 0;
-                    self.view_page = 0;
-                    self.hop(R_FILE);
-                }
+        // not inside ctx.input: the dialog blocks, and egui stays locked meanwhile
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
+            let picked = pick_files();
+            if !picked.is_empty() {
+                self.file = picked.join("; ");
+                self.tab = Tab::Print;
+                self.view_file = 0;
+                self.view_page = 0;
+                self.hop(R_FILE);
             }
+        }
+        ctx.input(|i| {
             if i.modifiers.command && i.key_pressed(Key::P) {
                 self.tab = Tab::Print;
                 self.try_print();
@@ -3354,7 +3363,7 @@ impl GuiApp {
                         self.undo_discard();
                     }
                     if ui
-                        .add_enabled(!busy, |ui: &mut egui::Ui| {
+                        .add_enabled(!busy && self.flip.is_none(), |ui: &mut egui::Ui| {
                             toggle_pill(ui, p, t.copy_scan, false, 22.0)
                         })
                         .clicked()
@@ -3980,7 +3989,7 @@ impl GuiApp {
                 self.save_scans();
             }
 
-            let copy_resp = accent_outline_btn(ui, p, &copy_label, !busy);
+            let copy_resp = accent_outline_btn(ui, p, &copy_label, !busy && self.flip.is_none());
             if copy_resp.hovered() {
                 self.focused_row = S_COPY;
             }
@@ -6095,6 +6104,18 @@ mod tests {
     }
 
     #[test]
+    fn gui_copy_waits_for_the_back_side() {
+        let mut app = GuiApp::new_state(false, "test/fisica_3paginas.pdf".into(), true);
+        app.duplex = true;
+        let res = app.duplex_batch(vec![app.file.clone()], 0, String::new(), true);
+        app.show(res);
+        let back = app.flip.as_ref().unwrap().back.0.file.clone();
+        app.copy();
+        assert!(app.busy.is_none());
+        assert_eq!(app.flip.as_ref().unwrap().back.0.file, back);
+    }
+
+    #[test]
     fn gui_cancelled_fronts_do_not_ask_to_flip() {
         let pdf = "test/fisica_3paginas.pdf";
         let mut app = GuiApp::new_state(false, String::new(), true);
@@ -6172,6 +6193,7 @@ mod tests {
         let page = |name: &str| ScannedPage {
             orig: name.into(),
             file: name.into(),
+            dpi: 300,
             rot: 0,
             filter: 0,
             keep: false,
