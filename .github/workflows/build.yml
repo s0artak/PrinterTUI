@@ -17,8 +17,8 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: printertui-linux-x86_64, test: true }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: printertui-linux-aarch64, test: true }
-          - { os: macos-latest, target: aarch64-apple-darwin, name: printegui-macos-aarch64, test: true }
-          - { os: macos-latest, target: x86_64-apple-darwin, name: printegui-macos-x86_64, test: true }
+          # both in one job: GitHub often has no macOS runner to give, and then the whole run fails
+          - { os: macos-latest, target: aarch64-apple-darwin, also: x86_64-apple-darwin, name: printegui-macos, test: true }
           # the tests print for real to "Microsoft Print to PDF"
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: printegui-windows-x86_64.exe, exe: .exe, test: true }
           - { os: windows-11-arm, target: aarch64-pc-windows-msvc, name: printegui-windows-aarch64.exe, exe: .exe, test: true }
@@ -33,13 +33,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
           echo "CC=musl-gcc" >> "$GITHUB_ENV"
-      - run: rustup target add ${{ matrix.target }}
+      - run: rustup target add ${{ matrix.target }} ${{ matrix.also }}
       # nothing in src depends on the architecture: one target per system is enough
       - if: contains('x86_64-unknown-linux-musl aarch64-apple-darwin x86_64-pc-windows-msvc', matrix.target)
         run: |
           rustup component add clippy
           cargo clippy --all-targets --target ${{ matrix.target }} -- -D warnings
-      - run: cargo build --release --target ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }} ${{ matrix.also && format('--target {0}', matrix.also) }}
       # the installers: syntax, and the speech bubble's text measuring with this system's awk / PowerShell
       - if: runner.os != 'Windows'
         run: |
@@ -73,7 +73,7 @@ jobs:
           if ((Cols ([string]::new([char[]](0x4F60, 0x597D)) + 'ab')) -ne 6) { exit 1 }
           if ((Wrap 'aaaa bbbbb' 9).Count -ne 2) { exit 1 }
       - if: matrix.test
-        run: cargo test --release --target ${{ matrix.target }}
+        run: cargo test --release --target ${{ matrix.target }} ${{ matrix.also && format('--target {0}', matrix.also) }}
       # the print path end to end: CUPS sends the job, through --print, to a "printer" that is nc
       # (a socket queue: a file: queue never wrote its file on the runner)
       - if: matrix.test && runner.os == 'Linux'
@@ -87,15 +87,22 @@ jobs:
           ./target/${{ matrix.target }}/release/printertui --print test/one-page.pdf
           for i in $(seq 60); do cmp -s test/one-page.pdf printed.pdf && exit 0; sleep 0.5; done
           lpstat -l -o; sudo tail -30 /var/log/cups/error_log; exit 1
-      - run: cp target/${{ matrix.target }}/release/printertui${{ matrix.exe }} ${{ matrix.name }}
+      - if: runner.os != 'macOS'
+        run: cp target/${{ matrix.target }}/release/printertui${{ matrix.exe }} ${{ matrix.name }}
       # install.sh and install.ps1 refuse a binary that does not match this
-      - run: (sha256sum ${{ matrix.name }} || shasum -a 256 ${{ matrix.name }}) > ${{ matrix.name }}.sha256
+      - if: runner.os != 'macOS'
+        run: sha256sum ${{ matrix.name }} > ${{ matrix.name }}.sha256
       # macOS: the app for Finder and Launchpad, signed ad hoc (install.sh puts it in /Applications)
       - if: runner.os == 'macOS'
         run: |
+          for arch in aarch64 x86_64; do
+          name=printegui-macos-$arch
+          cp target/$arch-apple-darwin/release/printertui $name
+          shasum -a 256 $name > $name.sha256
           app=PrinterTUI.app
+          rm -rf $app unpacked
           mkdir -p $app/Contents/MacOS $app/Contents/Resources
-          cp ${{ matrix.name }} $app/Contents/MacOS/printertui
+          cp $name $app/Contents/MacOS/printertui
           cp assets/printertui.icns $app/Contents/Resources/
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           cat > $app/Contents/Info.plist <<EOF
@@ -118,19 +125,17 @@ jobs:
           plutil -lint $app/Contents/Info.plist
           codesign --force --deep -s - $app
           codesign --verify --deep --strict $app
-          ditto -c -k --keepParent $app ${{ matrix.name }}.app.zip
-          shasum -a 256 ${{ matrix.name }}.app.zip > ${{ matrix.name }}.app.zip.sha256
+          ditto -c -k --keepParent $app $name.app.zip
+          shasum -a 256 $name.app.zip > $name.app.zip.sha256
           # what install.sh does with it
-          ditto -x -k ${{ matrix.name }}.app.zip unpacked
+          ditto -x -k $name.app.zip unpacked
           unpacked/$app/Contents/MacOS/printertui --version
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: |
-            ${{ matrix.name }}
-            ${{ matrix.name }}.sha256
-            ${{ matrix.name }}.app.zip
-            ${{ matrix.name }}.app.zip.sha256
+            ${{ matrix.name }}*
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
