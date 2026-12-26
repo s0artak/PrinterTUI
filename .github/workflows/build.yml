@@ -6,11 +6,18 @@ on:
     tags: ["v*"]
   pull_request:
 
+# a new push replaces the run of the previous one; a release always finishes
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 permissions:
   contents: read
 
 jobs:
   build:
+    # a pull request from this repo is already built by its push; this is for forks
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
