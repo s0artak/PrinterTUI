@@ -662,11 +662,10 @@ pub fn discover() -> Vec<(String, String)> {
 
 /// Adds an IPP printer with Windows' own IPP driver; Windows asks for administrator rights.
 pub fn add_printer(name: &str, uri: &str) -> Result<(), String> {
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    let add = format!("Add-Printer -Name {} -IppURL {}", quote(name), quote(uri));
+    let add = format!("Add-Printer -Name {} -IppURL {}", ps_quote(name), ps_quote(uri));
     let elevate = format!(
         "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',{}; exit $p.ExitCode",
-        quote(&add)
+        ps_quote(&add)
     );
     run("powershell", &["-NoProfile", "-Command", &elevate])?;
     if printers().iter().any(|p| p == name) { Ok(()) } else { Err(format!("Windows did not add {name}")) }
