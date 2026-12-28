@@ -56,6 +56,19 @@ pub fn wait_for_job(id: &str) -> bool {
     }
 }
 
+/// Text as a PowerShell string. PowerShell ends one at a typographic quote too, and names come from the network.
+#[cfg(any(windows, test))]
+fn ps_quote(text: &str) -> String {
+    let mut quoted = String::from("'");
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted + "'"
+}
+
 fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     let ctype = std::env::var_os("LC_ALL").or_else(|| std::env::var_os("LC_CTYPE")).or_else(|| std::env::var_os("LANG"));
     let mut command = Command::new(cmd);
@@ -2089,4 +2102,12 @@ fn awkward_files() {
         assert_eq!(page_count(&printable(&p("Report v1.2.html"), 100, "A4").unwrap()), Some(1));
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn powershell_strings_end_where_they_should() {
+    assert_eq!(ps_quote("HP Smart Tank"), "'HP Smart Tank'");
+    assert_eq!(ps_quote("Ana's \u{2018}a\u{2019} \u{201A}b\u{201B}"), "'Ana''s \u{2018}\u{2018}a\u{2019}\u{2019} \u{201A}\u{201A}b\u{201B}\u{201B}'");
+    // text in text, as for the window with administrator rights
+    assert_eq!(ps_quote(&ps_quote("\u{2019}")), "'''\u{2019}\u{2019}\u{2019}\u{2019}'''");
 }
