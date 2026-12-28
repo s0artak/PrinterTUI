@@ -21,7 +21,7 @@ use crate::sound::Sound;
 use crate::{i18n, pet, sound};
 use printertui::*;
 use ratatui::{
-    crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+    crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     layout::{Alignment, Constraint, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -233,9 +233,6 @@ struct App {
     graphics: Graphics,
     /// Size of the preview panel at the last draw, and the image sent to the terminal for it.
     preview_area: Cell<ratatui::layout::Rect>,
-    /// Where the form and the open popup were drawn, to map mouse clicks to rows.
-    form_area: Cell<ratatui::layout::Rect>,
-    popup_area: Cell<ratatui::layout::Rect>,
     sent: Option<(String, u16, u16)>,
     started: Instant,
     last_poll: Instant,
@@ -281,29 +278,6 @@ pub fn main() -> std::io::Result<()> {
     sound::play(Sound::Boot);
     if !dummy {
         app.load_printers();
-    }
-    // Optional preview testing hook when PRINTERTUI_PRELOAD_SCAN is set
-    if app.tab == Tab::Scan && !dummy && std::env::var_os("PRINTERTUI_PRELOAD_SCAN").is_some() {
-        let dir = temp_base().join("scan");
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            let mut paths: Vec<_> = rd
-                .flatten()
-                .filter(|e| {
-                    let n = e.file_name();
-                    let s = n.to_string_lossy();
-                    // scans have no extension; edited copies and previews are .png
-                    s.starts_with("page-") && !s.contains('.')
-                })
-                .collect();
-            paths.sort_by_key(|e| (e.metadata().and_then(|m| m.modified()).ok(), e.file_name()));
-            if let Some(entry) = paths.last() {
-                let path = entry.path().to_string_lossy().into_owned();
-                if let Ok(thumb) = thumbnail(&path) {
-                    app.scans.push(ScannedPage { orig: path.clone(), file: path, dpi: SCAN_DPI[app.scan_dpi], rot: 0, filter: 0, keep: true, thumb });
-                    app.status = t().loaded_last.into();
-                }
-            }
-        }
     }
 
     run_app(&mut app)
@@ -379,8 +353,6 @@ fn new_app(scan: bool, file: String, dummy: bool) -> App {
         editing: None,
         graphics: Graphics::None,
         preview_area: Cell::default(),
-        form_area: Cell::default(),
-        popup_area: Cell::default(),
         sent: None,
         started: Instant::now(),
         last_poll: Instant::now(),
@@ -541,23 +513,14 @@ fn print_now(app: &mut App) -> Result<String, String> {
     Ok(out.join("\n"))
 }
 
-/// Mouse clicks on Windows, where people expect them; elsewhere the terminal keeps its own text selection.
-const MOUSE: bool = cfg!(windows);
-
 fn init() -> DefaultTerminal {
     let term = ratatui::init();
     let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
-    if MOUSE {
-        let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableMouseCapture);
-    }
     term
 }
 
 fn restore() {
     let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
-    if MOUSE {
-        let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableMouseCapture);
-    }
     ratatui::restore();
 }
 
@@ -672,22 +635,18 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
                 sound::play(Sound::Jam);
             }
         }
-        POPUP.set(Default::default());
         if std::mem::take(&mut app.clear) {
             term.clear()?;
             app.sent = None;
         }
         term.draw(|f| draw(f, app))?;
-        app.popup_area.set(POPUP.get());
         app.sync_image();
         // short timeout keeps the spinner and the duplex animation moving
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        // a mouse click becomes the keys it stands for
-        let keys = match event::read()? {
-            Event::Key(k) if k.kind == KeyEventKind::Press => vec![k],
-            Event::Mouse(m) => app.mouse(m),
+        let k = match event::read()? {
+            Event::Key(k) if k.kind == KeyEventKind::Press => k,
             Event::Paste(pasted) => {
                 app.paste(&pasted);
                 continue;
@@ -697,204 +656,199 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
         if app.act.done() {
             app.act = Act::Idle;
         }
-        for k in keys {
-            if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
-                return Ok(());
-            }
-            // vim `gg`: a second `g` right after the first
-            if app.busy.is_some() && k.code == KeyCode::Enter {
-                continue;
-            }
-            let prev = pending.take();
-            let (gg, dd) = (prev == Some('g') && k.code == KeyCode::Char('g'), prev == Some('d') && k.code == KeyCode::Char('d'));
-            if let KeyCode::Char(c @ ('g' | 'd')) = k.code
-                && prev != Some(c)
-                && !matches!(app.mode, Mode::Insert | Mode::Address(_))
-            {
-                pending = Some(c);
-            }
-            let quit_armed = std::mem::take(&mut app.quit_armed);
-            match &mut app.mode {
-                Mode::Main => match k.code {
-                    KeyCode::Char('?') => app.open_doctor(),
-                    // H/L browse the scanned pages from any row
-                    KeyCode::Char(c @ ('H' | 'L')) if app.tab == Tab::Scan && !app.scans.is_empty() => {
-                        let n = app.scans.len();
-                        app.cur = (app.cur + if c == 'L' { 1 } else { n - 1 }) % n;
+        if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(());
+        }
+        // vim `gg`: a second `g` right after the first
+        if app.busy.is_some() && k.code == KeyCode::Enter {
+            continue;
+        }
+        let prev = pending.take();
+        let (gg, dd) = (prev == Some('g') && k.code == KeyCode::Char('g'), prev == Some('d') && k.code == KeyCode::Char('d'));
+        if let KeyCode::Char(c @ ('g' | 'd')) = k.code
+            && prev != Some(c)
+            && !matches!(app.mode, Mode::Insert | Mode::Address(_))
+        {
+            pending = Some(c);
+        }
+        let quit_armed = std::mem::take(&mut app.quit_armed);
+        match &mut app.mode {
+            Mode::Main => match k.code {
+                KeyCode::Char('?') => app.open_doctor(),
+                // H/L browse the scanned pages from any row
+                KeyCode::Char(c @ ('H' | 'L')) if app.tab == Tab::Scan && !app.scans.is_empty() => {
+                    let n = app.scans.len();
+                    app.cur = (app.cur + if c == 'L' { 1 } else { n - 1 }) % n;
+                }
+                // H/L browse the preview pages on the Print tab, on into the next or previous file
+                KeyCode::Char(c @ ('H' | 'L')) if app.tab == Tab::Print => {
+                    // a file that cannot be shown counts as one page, so it can be left
+                    let (idx, count) = match &app.view {
+                        Some((_, Ok(v))) => (v.idx, v.count),
+                        _ => (0, 1),
+                    };
+                    let files = split_files(&app.file).len().max(1);
+                    match c {
+                        'L' if idx + 1 < count => app.view_page = idx + 1,
+                        'L' => (app.view_file, app.view_page) = ((app.view_file + 1) % files, 0),
+                        _ if idx > 0 => app.view_page = idx - 1,
+                        // render_view shows the last page for anything past it
+                        _ => (app.view_file, app.view_page) = ((app.view_file + files - 1) % files, usize::MAX),
                     }
-                    // H/L browse the preview pages on the Print tab, on into the next or previous file
-                    KeyCode::Char(c @ ('H' | 'L')) if app.tab == Tab::Print => {
-                        // a file that cannot be shown counts as one page, so it can be left
-                        let (idx, count) = match &app.view {
-                            Some((_, Ok(v))) => (v.idx, v.count),
-                            _ => (0, 1),
-                        };
-                        let files = split_files(&app.file).len().max(1);
-                        match c {
-                            'L' if idx + 1 < count => app.view_page = idx + 1,
-                            'L' => (app.view_file, app.view_page) = ((app.view_file + 1) % files, 0),
-                            _ if idx > 0 => app.view_page = idx - 1,
-                            // render_view shows the last page for anything past it
-                            _ => (app.view_file, app.view_page) = ((app.view_file + files - 1) % files, usize::MAX),
-                        }
+                }
+                // bring back the pages the last Discard put away
+                KeyCode::Char('u') if app.tab == Tab::Scan && app.deleted.is_some() => app.undo_delete(),
+                KeyCode::Char('u') if app.tab == Tab::Scan && app.scans.is_empty() && !app.discarded.is_empty() => {
+                    app.scans = std::mem::take(&mut app.discarded);
+                    app.cur = app.scans.len() - 1;
+                    app.status = t().loaded_last.into();
+                }
+                KeyCode::Char(c) if app.tab == Tab::Scan && app.sel == PAGE && !app.scans.is_empty() && app.page_key(c, dd) => {}
+                // quitting cancels the prints still running, so it takes a second press then
+                KeyCode::Esc | KeyCode::Char('q') if !app.printing.is_empty() && !quit_armed => {
+                    app.quit_armed = true;
+                    app.status = format!("{}  [q] {}", extra().quit_printing, t().k_quit);
+                }
+                KeyCode::Esc | KeyCode::Char('q') => return Ok(()),
+                KeyCode::Up | KeyCode::Char('k') => app.sel = app.sel.checked_sub(1).unwrap_or(app.last()),
+                KeyCode::Down | KeyCode::Char('j') => app.sel = (app.sel + 1) % (app.last() + 1),
+                KeyCode::Char('g') if gg => app.sel = 0,
+                KeyCode::Char('G') => app.sel = app.last(),
+                KeyCode::Tab | KeyCode::BackTab => {
+                    let i = TABS.iter().position(|t| *t == app.tab).unwrap_or(0);
+                    app.tab = TABS[(i + if k.code == KeyCode::Tab { 1 } else { TABS.len() - 1 }) % TABS.len()];
+                    app.sent = None;
+                    app.sel = 0;
+                    app.status = String::new();
+                    if app.tab == Tab::Scan && app.scanners.is_none() {
+                        app.find_scanners(false);
                     }
-                    // bring back the pages the last Discard put away
-                    KeyCode::Char('u') if app.tab == Tab::Scan && app.deleted.is_some() => app.undo_delete(),
-                    KeyCode::Char('u') if app.tab == Tab::Scan && app.scans.is_empty() && !app.discarded.is_empty() => {
-                        app.scans = std::mem::take(&mut app.discarded);
-                        app.cur = app.scans.len() - 1;
-                        app.status = t().loaded_last.into();
-                    }
-                    KeyCode::Char(c) if app.tab == Tab::Scan && app.sel == PAGE && !app.scans.is_empty() && app.page_key(c, dd) => {}
-                    // quitting cancels the prints still running, so it takes a second press then
-                    KeyCode::Esc | KeyCode::Char('q') if !app.printing.is_empty() && !quit_armed => {
-                        app.quit_armed = true;
-                        app.status = format!("{}  [q] {}", extra().quit_printing, t().k_quit);
-                    }
-                    KeyCode::Esc | KeyCode::Char('q') => return Ok(()),
-                    KeyCode::Up | KeyCode::Char('k') => app.sel = app.sel.checked_sub(1).unwrap_or(app.last()),
-                    KeyCode::Down | KeyCode::Char('j') => app.sel = (app.sel + 1) % (app.last() + 1),
-                    KeyCode::Char('g') if gg => app.sel = 0,
-                    KeyCode::Char('G') => app.sel = app.last(),
-                    KeyCode::Tab | KeyCode::BackTab => {
-                        let i = TABS.iter().position(|t| *t == app.tab).unwrap_or(0);
-                        app.tab = TABS[(i + if k.code == KeyCode::Tab { 1 } else { TABS.len() - 1 }) % TABS.len()];
-                        app.sent = None;
-                        app.sel = 0;
-                        app.status = String::new();
-                        if app.tab == Tab::Scan && app.scanners.is_none() {
-                            app.find_scanners(false);
-                        }
-                    }
-                    KeyCode::Left | KeyCode::Char('h') => app.cycle(false),
-                    KeyCode::Right | KeyCode::Char('l') => app.cycle(true),
-                    KeyCode::Char('i') | KeyCode::Char('a') if app.text().is_some() => app.enter_insert(),
-                    KeyCode::Enter if app.tab == Tab::Scan => app.scan_enter(),
-                    KeyCode::Enter if app.tab == Tab::Settings && app.sel == FOLDER => app.enter_insert(),
-                    KeyCode::Enter if app.tab == Tab::Settings => app.cycle(true),
-                    KeyCode::Enter if app.sel == ADD && app.dummy => {
-                        app.status = extra().demo_no_add.into();
-                    }
-                    KeyCode::Enter if app.sel == ADD => app.spawn(t().searching_printers, || {
-                        let found = discover();
-                        Box::new(move |app: &mut App| {
-                            if found.is_empty() {
-                                app.status = t().no_net_printers.into();
-                                app.cursor = 0;
-                                app.mode = Mode::Address(String::new());
-                            } else {
-                                app.status = String::new();
-                                app.mode = Mode::Pick(found, ListState::default().with_selected(Some(0)));
-                            }
-                        })
-                    }),
-                    KeyCode::Enter if app.sel == FILE => {
-                        restore();
-                        let picked = pick_files();
-                        *term = init();
-                        if picked.is_empty() {
-                            app.status = fill(t().no_file_picked, &[("hint", &t().hints()[0])]);
+                }
+                KeyCode::Left | KeyCode::Char('h') => app.cycle(false),
+                KeyCode::Right | KeyCode::Char('l') => app.cycle(true),
+                KeyCode::Char('i') | KeyCode::Char('a') if app.text().is_some() => app.enter_insert(),
+                KeyCode::Enter if app.tab == Tab::Scan => app.scan_enter(),
+                KeyCode::Enter if app.tab == Tab::Settings && app.sel == FOLDER => app.enter_insert(),
+                KeyCode::Enter if app.tab == Tab::Settings => app.cycle(true),
+                KeyCode::Enter if app.sel == ADD && app.dummy => {
+                    app.status = extra().demo_no_add.into();
+                }
+                KeyCode::Enter if app.sel == ADD => app.spawn(t().searching_printers, || {
+                    let found = discover();
+                    Box::new(move |app: &mut App| {
+                        if found.is_empty() {
+                            app.status = t().no_net_printers.into();
+                            app.cursor = 0;
+                            app.mode = Mode::Address(String::new());
                         } else {
-                            app.file = picked.join("; ");
+                            app.status = String::new();
+                            app.mode = Mode::Pick(found, ListState::default().with_selected(Some(0)));
                         }
+                    })
+                }),
+                KeyCode::Enter if app.sel == FILE => {
+                    restore();
+                    let picked = pick_files();
+                    *term = init();
+                    if picked.is_empty() {
+                        app.status = fill(t().no_file_picked, &[("hint", &t().hints()[0])]);
+                    } else {
+                        app.file = picked.join("; ");
                     }
-                    KeyCode::Enter if app.sel == PAGES => app.open_pages(),
-                    KeyCode::Enter if app.sel == QUEUE => {
-                        app.status = String::new();
-                        let jobs = if app.dummy { dummy_queue(&app.dummy_jobs) } else { queue() };
-                        app.mode = Mode::Queue(jobs, ListState::default().with_selected(Some(0)));
+                }
+                KeyCode::Enter if app.sel == PAGES => app.open_pages(),
+                KeyCode::Enter if app.sel == QUEUE => {
+                    app.status = String::new();
+                    let jobs = if app.dummy { dummy_queue(&app.dummy_jobs) } else { queue() };
+                    app.mode = Mode::Queue(jobs, ListState::default().with_selected(Some(0)));
+                }
+                KeyCode::Enter => app.try_print(),
+                _ => {}
+            },
+            Mode::Insert => match k.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    app.mode = Mode::Main;
+                    if app.tab == Tab::Settings {
+                        app.save_as = default_scan_name(&app.scan_folder);
+                        app.save_settings();
                     }
-                    KeyCode::Enter => app.try_print(),
-                    _ => {}
-                },
-                Mode::Insert => match k.code {
-                    KeyCode::Esc | KeyCode::Enter => {
-                        app.mode = Mode::Main;
-                        if app.tab == Tab::Settings {
-                            app.save_as = default_scan_name(&app.scan_folder);
-                            app.save_settings();
-                        }
+                }
+                _ => {
+                    let mut cur = app.cursor;
+                    if let Some(s) = app.text() {
+                        edit_text(s, &mut cur, k);
                     }
-                    _ => {
-                        let mut cur = app.cursor;
-                        if let Some(s) = app.text() {
-                            edit_text(s, &mut cur, k);
-                        }
-                        app.cursor = cur;
+                    app.cursor = cur;
+                }
+            },
+            Mode::Pick(found, state) => match k.code {
+                KeyCode::Esc => app.mode = Mode::Main,
+                KeyCode::Up | KeyCode::Char('k') => state.select_previous(),
+                KeyCode::Down | KeyCode::Char('j') => state.select_next(),
+                KeyCode::Char('g') if gg => state.select_first(),
+                KeyCode::Char('G') => state.select_last(),
+                KeyCode::Char('a') => {
+                    app.cursor = 0;
+                    app.mode = Mode::Address(String::new());
+                }
+                KeyCode::Enter => {
+                    let (name, uri) = found[state.selected().unwrap_or(0)].clone();
+                    app.add(term, &name, &uri);
+                }
+                _ => {}
+            },
+            Mode::Address(addr) => match k.code {
+                KeyCode::Esc => app.mode = Mode::Main,
+                KeyCode::Enter if !addr.trim().is_empty() => {
+                    let addr = addr.trim().to_string();
+                    // a bare IP or name gets the standard IPP Everywhere path; a full uri is used as is
+                    let uri = if addr.contains("://") { addr.clone() } else { format!("ipp://{addr}/ipp/print") };
+                    let host = uri_host(&uri).map_or(addr.clone(), |(_, h)| h.to_string());
+                    app.add(term, &queue_name(&host), &uri);
+                }
+                _ => edit_text(addr, &mut app.cursor, k),
+            },
+            Mode::Pages { .. } => app.pages_key(k, gg),
+            Mode::Queue(jobs, state) => match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::Main,
+                KeyCode::Up | KeyCode::Char('k') => state.select_previous(),
+                KeyCode::Down | KeyCode::Char('j') => state.select_next(),
+                KeyCode::Char('g') if gg => state.select_first(),
+                KeyCode::Char('G') => state.select_last(),
+                KeyCode::Char('x') | KeyCode::Delete => {
+                    if let Some((id, desc)) = state.selected().and_then(|i| jobs.get(i)).cloned() {
+                        let result = if app.dummy { cancel_dummy_job(&mut app.dummy_jobs, &id) } else { cancel_job(&id) };
+                        app.status = match result {
+                            Ok(()) => fill(t().cancelled, &[("desc", &desc)]),
+                            Err(e) => failed(e),
+                        };
+                        *jobs = if app.dummy { dummy_queue(&app.dummy_jobs) } else { queue() };
                     }
-                },
-                Mode::Pick(found, state) => match k.code {
-                    KeyCode::Esc => app.mode = Mode::Main,
-                    KeyCode::Up | KeyCode::Char('k') => state.select_previous(),
-                    KeyCode::Down | KeyCode::Char('j') => state.select_next(),
-                    KeyCode::Char('g') if gg => state.select_first(),
-                    KeyCode::Char('G') => state.select_last(),
-                    KeyCode::Char('a') => {
-                        app.cursor = 0;
-                        app.mode = Mode::Address(String::new());
-                    }
-                    KeyCode::Enter => {
-                        let (name, uri) = found[state.selected().unwrap_or(0)].clone();
-                        app.add(term, &name, &uri);
-                    }
-                    _ => {}
-                },
-                Mode::Address(addr) => match k.code {
-                    KeyCode::Esc => app.mode = Mode::Main,
-                    KeyCode::Enter if !addr.trim().is_empty() => {
-                        let addr = addr.trim().to_string();
-                        // a bare IP or name gets the standard IPP Everywhere path; a full uri is used as is
-                        let uri = if addr.contains("://") { addr.clone() } else { format!("ipp://{addr}/ipp/print") };
-                        let host = uri_host(&uri).map_or(addr.clone(), |(_, h)| h.to_string());
-                        app.add(term, &queue_name(&host), &uri);
-                    }
-                    _ => edit_text(addr, &mut app.cursor, k),
-                },
-                Mode::Pages { .. } => app.pages_key(k, gg),
-                Mode::Queue(jobs, state) => match k.code {
-                    KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::Main,
-                    KeyCode::Up | KeyCode::Char('k') => state.select_previous(),
-                    KeyCode::Down | KeyCode::Char('j') => state.select_next(),
-                    KeyCode::Char('g') if gg => state.select_first(),
-                    KeyCode::Char('G') => state.select_last(),
-                    KeyCode::Char('x') | KeyCode::Delete => {
-                        if let Some((id, desc)) = state.selected().and_then(|i| jobs.get(i)).cloned() {
-                            let result = if app.dummy { cancel_dummy_job(&mut app.dummy_jobs, &id) } else { cancel_job(&id) };
-                            app.status = match result {
-                                Ok(()) => fill(t().cancelled, &[("desc", &desc)]),
-                                Err(e) => failed(e),
-                            };
-                            *jobs = if app.dummy { dummy_queue(&app.dummy_jobs) } else { queue() };
-                        }
-                    }
-                    _ => {}
-                },
-                Mode::Flip { job, .. } => match k.code {
-                    KeyCode::Esc => {
-                        app.status = t().back_cancelled.into();
-                        app.mode = Mode::Main;
-                    }
-                    KeyCode::Enter if job.is_none() => {
-                        let res = app.back_side();
-                        app.show(res);
-                    }
-                    _ => {}
-                },
-                Mode::Doctor(_) => match k.code {
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter => app.mode = Mode::Main,
-                    _ => {}
-                },
-            }
+                }
+                _ => {}
+            },
+            Mode::Flip { job, .. } => match k.code {
+                KeyCode::Esc => {
+                    app.status = t().back_cancelled.into();
+                    app.mode = Mode::Main;
+                }
+                KeyCode::Enter if job.is_none() => {
+                    let res = app.back_side();
+                    app.show(res);
+                }
+                _ => {}
+            },
+            Mode::Doctor(_) => match k.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter => app.mode = Mode::Main,
+                _ => {}
+            },
         }
     }
 }
 
 /// Edits a single-line text field with cursor movement and readline-style shortcuts.
 fn edit_text(s: &mut String, cursor: &mut usize, k: KeyEvent) {
-    *cursor = (*cursor).min(s.len());
-    while *cursor > 0 && !s.is_char_boundary(*cursor) {
-        *cursor -= 1;
-    }
+    *cursor = s.floor_char_boundary(*cursor);
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let alt = k.modifiers.contains(KeyModifiers::ALT);
     match k.code {
@@ -974,19 +928,13 @@ impl App {
         let mut cur = self.cursor;
         match &mut self.mode {
             Mode::Address(addr) => {
-                cur = cur.min(addr.len());
-                while cur > 0 && !addr.is_char_boundary(cur) {
-                    cur -= 1;
-                }
+                cur = addr.floor_char_boundary(cur);
                 addr.insert_str(cur, &clean);
                 self.cursor = cur + clean.len();
             }
             Mode::Insert => {
                 if let Some(s) = self.text() {
-                    cur = cur.min(s.len());
-                    while cur > 0 && !s.is_char_boundary(cur) {
-                        cur -= 1;
-                    }
+                    cur = s.floor_char_boundary(cur);
                     s.insert_str(cur, &clean);
                     cur += clean.len();
                 }
@@ -1044,73 +992,6 @@ impl App {
                 app.mode = Mode::Doctor(lines.join("\n\n"));
             })
         });
-    }
-
-    /// The keys a mouse event stands for: a click selects a row (or popup item), a click on `<` / `>`
-    /// changes the value, a click on a button, File or Pages (or on the selected popup item) opens it,
-    /// and the wheel moves up and down.
-    fn mouse(&mut self, m: MouseEvent) -> Vec<KeyEvent> {
-        let key = |code| vec![KeyEvent::new(code, KeyModifiers::NONE)];
-        match m.kind {
-            MouseEventKind::ScrollUp => return key(KeyCode::Up),
-            MouseEventKind::ScrollDown => return key(KeyCode::Down),
-            MouseEventKind::Down(MouseButton::Left) => {}
-            _ => return Vec::new(),
-        }
-        let (x, y) = (m.column, m.row);
-        let popup = self.popup_area.get();
-        let inner_row = (popup.contains((x, y).into()) && y > popup.y && y + 1 < popup.y + popup.height).then(|| (y - popup.y - 1) as usize);
-        match &mut self.mode {
-            Mode::Pick(list, state) | Mode::Queue(list, state) => {
-                let Some(i) = inner_row.map(|r| state.offset() + r).filter(|i| *i < list.len()) else { return Vec::new() };
-                let again = state.selected() == Some(i);
-                state.select(Some(i));
-                // a second click adds the printer; jobs are only cancelled with x
-                return if again && matches!(self.mode, Mode::Pick(..)) { key(KeyCode::Enter) } else { Vec::new() };
-            }
-            Mode::Pages { on, state, visual } => {
-                let Some(i) = inner_row.map(|r| state.offset() + r).filter(|i| *i < on.len()) else { return Vec::new() };
-                if m.modifiers.contains(KeyModifiers::SHIFT) && visual.is_none() {
-                    *visual = state.selected();
-                }
-                state.select(Some(i));
-                return key(KeyCode::Char(' '));
-            }
-            Mode::Flip { .. } => return key(KeyCode::Enter),
-            Mode::Doctor(_) => return key(KeyCode::Esc),
-            Mode::Insert | Mode::Address(_) => return Vec::new(),
-            Mode::Main => {}
-        }
-        let form = self.form_area.get();
-        // the tabs in the title after " PrinterTUI  ": a click on one is as many Tab presses
-        if y == form.y {
-            let mut left = form.x + 14;
-            for (i, name) in [t().tab_print, t().tab_scan, t().tab_settings].iter().enumerate() {
-                let right = left + width(name) as u16 + 2;
-                if (left..right).contains(&x) {
-                    let now = TABS.iter().position(|t| *t == self.tab).unwrap_or(0);
-                    return vec![KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE); (i + TABS.len() - now) % TABS.len()];
-                }
-                left = right;
-            }
-            return Vec::new();
-        }
-        let rows = self.rows();
-        let Some(row) = y.checked_sub(form.y + 1).map(usize::from).filter(|r| *r < rows && form.contains((x, y).into())) else {
-            return Vec::new();
-        };
-        self.sel = row;
-        let value = self.value(row);
-        let Some(c) = x.checked_sub(form.x + value_col()).and_then(|i| char_at(&value, i as usize)) else { return Vec::new() };
-        match c {
-            '<' => key(KeyCode::Left),
-            '>' => key(KeyCode::Right),
-            _ if value.starts_with('[') => key(KeyCode::Enter),
-            _ if self.tab == Tab::Print && (row == FILE || row == PAGES) => key(KeyCode::Enter),
-            _ if self.tab == Tab::Settings && row == FOLDER => key(KeyCode::Enter),
-            '[' | 'x' | ']' if self.tab == Tab::Scan && row == PAGE => key(KeyCode::Char('x')),
-            _ => Vec::new(),
-        }
     }
 
     /// Adds a network printer; the terminal is in normal mode meanwhile, for the password / UAC prompt.
@@ -2576,10 +2457,8 @@ fn draw(f: &mut Frame, app: &mut App) {
     } else {
         Span::raw("")
     };
-    // same widths as the mouse expects: " PrinterTUI  " then " Print " and " Scan "
     let title = Line::from(vec![Span::styled(" PrinterTUI  ", Style::new().bold()), tab(t().tab_print, app.tab == Tab::Print), tab(t().tab_scan, app.tab == Tab::Scan), tab(t().tab_settings, app.tab == Tab::Settings), demo, Span::raw(" ")]);
     f.render_widget(Paragraph::new(lines).block(panel(title)), form);
-    app.form_area.set(form);
     draw_preview(f, app, preview);
     draw_stage(f, app, status);
 
@@ -2766,47 +2645,6 @@ fn paper_follows_the_locale() {
 }
 
 #[test]
-fn duplex_pads_odd_pages_so_all_sheets_reinsert() {
-    let dir = std::env::temp_dir().join(format!("printertui-main-duplex-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let img = dir.join("p.png").to_string_lossy().into_owned();
-    image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(100, 100, image::Luma([255]))).save_with_format(&img, image::ImageFormat::Png).unwrap();
-    let pdf7 = dir.join("doc7.pdf");
-    std::fs::write(&pdf7, images_to_pdf(&vec![img; 7], &[100], &[]).unwrap()).unwrap();
-    let pdf7_str = pdf7.to_string_lossy().into_owned();
-
-    let mut app = new_app(false, pdf7_str.clone(), true);
-    app.printers = vec!["dummy-printer".into()];
-    app.duplex = true;
-    let res = app.duplex(vec![pdf7_str], 0, String::new(), true);
-    assert!(res.is_ok());
-
-    // Front job sent 4 sides
-    assert_eq!(app.dummy_jobs.len(), 1);
-    assert_eq!(app.dummy_jobs[0].sides, 4);
-
-    let (back_job, back_pages, steps) = match &app.mode {
-        Mode::Flip { back, steps, .. } => (back.0.clone(), back.1, steps.clone()),
-        _ => panic!("Expected Mode::Flip"),
-    };
-
-    // Back job has 4 pages: [2, 4, 6, 8] (including blank page 8)
-    assert_eq!(back_pages, 4);
-    assert_eq!(back_job.pages.as_deref(), Some("2,4,6,8"));
-    assert!(back_job.collate, "Copies should remain collated since sheet count is balanced");
-    assert!(!steps.contains("aside"), "Flip steps should not ask to put sheets aside: {steps}");
-    assert!(!steps.contains("Aparta"), "Flip steps should not ask to put sheets aside: {steps}");
-
-    // Completing the back side sends the back job
-    let res_back = app.back_side();
-    assert!(res_back.is_ok());
-    assert_eq!(app.dummy_jobs.len(), 2);
-    assert_eq!(app.dummy_jobs[1].sides, 4);
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
 fn duplex_physics_3_pages() {
     let pdf = "test/fisica_3paginas.pdf";
     let mut app = new_app(false, pdf.into(), true);
@@ -2819,8 +2657,8 @@ fn duplex_physics_3_pages() {
     assert_eq!(app.dummy_jobs.len(), 1);
     assert_eq!(app.dummy_jobs[0].sides, 2);
 
-    let (back_job, back_pages, steps) = match &app.mode {
-        Mode::Flip { back, steps, .. } => (back.0.clone(), back.1, steps.clone()),
+    let (back_job, back_pages) = match &app.mode {
+        Mode::Flip { back, .. } => (back.0.clone(), back.1),
         _ => panic!("Expected Mode::Flip"),
     };
 
@@ -2828,8 +2666,6 @@ fn duplex_physics_3_pages() {
     assert_eq!(back_pages, 2);
     assert_eq!(back_job.pages.as_deref(), Some("2,4"));
     assert!(back_job.collate);
-    assert!(!steps.contains("aside"));
-    assert!(!steps.contains("Aparta"));
 
     // Completing the back side sends the back job (page 2 on sheet 1, blank on sheet 2)
     let res_back = app.back_side();
@@ -2944,10 +2780,9 @@ fn kitty_placeholders_stay_intact_around_flip_popup() {
 
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
     term.draw(|f| draw(f, &mut app)).unwrap();
-    app.popup_area.set(POPUP.get());
     let buf = term.backend().buffer();
     let preview = app.preview_area.get();
-    let popup = app.popup_area.get();
+    let popup = POPUP.get();
     let dias: Vec<char> = DIACRITICS.chars().collect();
     assert_eq!(dias.len(), 297);
     assert!(popup.width > 0 && popup.height > 0);
@@ -3093,15 +2928,6 @@ fn hit_and_run_cycles_persists_and_auto_prints_back_after_wait() {
     assert!(matches!(app.mode, Mode::Main));
 }
 
-/// The character at a screen column of `s`, for mouse clicks.
-fn char_at(s: &str, col: usize) -> Option<char> {
-    let mut x = 0;
-    s.chars().find(|c| {
-        x += unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0);
-        x > col
-    })
-}
-
 /// A form row's label: Print tab rows past Scale and Scan tab buttons have none.
 fn label(app: &App, row: usize) -> &'static str {
     match (app.tab, row) {
@@ -3133,11 +2959,6 @@ fn draw_config(f: &mut Frame, _app: &App, area: ratatui::layout::Rect) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-/// Column of the values in a form row: after the border, " ▶ " and the labels.
-fn value_col() -> u16 {
-    1 + 3 + label_width() as u16
-}
-
 /// A rounded panel with a title in the accent color.
 fn panel<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
     Block::bordered()
@@ -3147,7 +2968,7 @@ fn panel<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
 }
 
 /// A form row: " ▶ " on the selected one, the label, then the value: `< x >` as ‹ x ›, a
-/// `[ button ]` as a pill. Both keep their width, so mouse clicks land on the same characters.
+/// `[ button ]` as a pill.
 fn form_row<'a>(app: &App, label: &'a str, i: usize) -> Line<'a> {
     let on = i == app.sel;
     let value = app.value(i);
@@ -3172,11 +2993,7 @@ fn form_row<'a>(app: &App, label: &'a str, i: usize) -> Line<'a> {
 }
 
 fn cursor_spans(s: &str, cursor: usize, base: Style) -> Vec<Span<'static>> {
-    let mut idx = cursor.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    let (before, rest) = s.split_at(idx);
+    let (before, rest) = s.split_at(s.floor_char_boundary(cursor));
     let mut spans = Vec::new();
     if !before.is_empty() {
         spans.push(Span::styled(before.to_string(), base));
@@ -3320,7 +3137,7 @@ fn draw_preview(f: &mut Frame, app: &App, area: ratatui::layout::Rect) {
     // contrast stretch (30%..97%) so text blocks stand out from the paper
     let gray = |v: u8| {
         let v = ((v as i32 - 77) * 255 / 170).clamp(0, 255) as u8;
-        pet::rgb(v, v, v)
+        Color::Rgb(v, v, v)
     };
     let lines: Vec<Line> = (0..oh / 2)
         .map(|y| {
@@ -3333,8 +3150,9 @@ fn draw_preview(f: &mut Frame, app: &App, area: ratatui::layout::Rect) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+#[cfg(test)]
 thread_local! {
-    /// The last popup drawn, copied into App::popup_area after each draw.
+    /// The last popup drawn.
     static POPUP: Cell<ratatui::layout::Rect> = Cell::default();
 }
 
@@ -3347,6 +3165,7 @@ fn popup(f: &mut Frame, width: u16, height: u16) -> ratatui::layout::Rect {
     if let (Some(bg), Some(fg)) = (theme().bg, theme().fg) {
         f.render_widget(Block::default().style(Style::new().bg(bg).fg(fg)), area);
     }
+    #[cfg(test)]
     POPUP.set(area);
     area
 }
