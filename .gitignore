@@ -3,3 +3,7 @@
 /.claude/
 # full-resolution demo video, kept local (docs/demo.mp4 is the one in the repo)
 /docs/demo-hq.mp4
+# written by packaging/update.sh for each release
+/packaging/aur/
+/packaging/homebrew/
+/packaging/winget/
