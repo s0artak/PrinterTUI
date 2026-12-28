@@ -28,23 +28,9 @@ and macOS now open a desktop GUI (egui) with the same layout, and Linux keeps th
 The pure-Rust replacements (`image`, `pdf-writer`, `lopdf`, `minreq`) go in for Linux and macOS too:
 one code path to test, and ImageMagick, qpdf and curl stop being dependencies there.
 
-## Phases
-
-1. **Seam.** `src/backend/{mod,unix,windows}.rs`, chosen with `#[cfg]`: the same free functions on both
-   sides (printers, printer_labels, submit(&Job), job_active, queue, cancel_job, discover, add_printer,
-   pick_files, scanners, scan, to_pdf, kill_children). Portable path helpers: config dir, home,
-   timestamp without `date`, `\` in file names. Linux/macOS behave exactly as before.
-2. **Pure-Rust documents and images** on every platform: `lopdf` page count, `image` for
-   thumbnail/edit_page, `pdf-writer` for save_scans, `minreq` for eSCL. Tests for each.
-3. **Windows printing:** winspool listing and jobs, pdfium printing, `Add-Printer` + mDNS.
-4. **Windows scanning and OCR:** `ImageScanner`, `Windows.Media.Ocr` text layer.
-5. **CI and install:** `windows-latest` (x86_64) and `windows-11-arm` (aarch64) jobs that build and run
-   the tests, `.exe` + `.sha256` in releases, `install.ps1` for `irm ... | iex` with the same checksum check.
-6. **Try it on real Windows** with a printer and a scanner (needs the owner): checklist below.
-
 ## Status
 
-Phases 1–5 are done, and the desktop GUI replaced the terminal UI on Windows and macOS (screen
+Everything above is done, and the desktop GUI replaced the terminal UI on Windows and macOS (screen
 readers through AccessKit). CI builds Windows x86_64 and ARM and runs the tests there, including a real
 print through pdfium to "Microsoft Print to PDF". `install.ps1` has the same menus, languages and
 pixel-art printer as `install.sh`; `pwsh test/installer-preview.ps1 [fresh|jam|smudge]` plays it.

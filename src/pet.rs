@@ -56,31 +56,6 @@ pub fn theme() -> &'static Theme {
     &THEMES[THEME.load(Ordering::Relaxed)].1
 }
 
-/// A 24-bit color, or the nearest of the 256 in terminals without 24-bit color (macOS Terminal).
-#[cfg(target_os = "linux")]
-pub fn rgb(r: u8, g: u8, b: u8) -> Color {
-    static TRUECOLOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let truecolor = *TRUECOLOR.get_or_init(|| {
-        let var = |k| std::env::var(k).unwrap_or_default();
-        var("TERM_PROGRAM") != "Apple_Terminal" || matches!(var("COLORTERM").as_str(), "truecolor" | "24bit")
-    });
-    if truecolor { Color::Rgb(r, g, b) } else { Color::Indexed(to_256(r, g, b)) }
-}
-
-/// The nearest xterm-256 color: a gray from the ramp, or one of the 6x6x6 cube.
-#[cfg(target_os = "linux")]
-fn to_256(r: u8, g: u8, b: u8) -> u8 {
-    if r == g && g == b {
-        return match r {
-            0..8 => 16,
-            249.. => 231,
-            v => 232 + (v - 8) / 10,
-        };
-    }
-    let q = |v: u8| if v < 48 { 0 } else if v < 115 { 1 } else { (v - 35) / 40 };
-    16 + 36 * q(r) + 6 * q(g) + q(b)
-}
-
 // . empty  w paper  o paper edge  k ink  b blue  d dark body  g light body  s slot  G green
 // r red  c cyan  L M the two lights. The paper has a gray edge, or it vanishes on a light terminal.
 const PRINTER: [&str; 10] = [
@@ -424,7 +399,7 @@ pub fn tanks(inks: &[(u32, i32, bool)]) -> Vec<Line<'static>> {
             inks.iter()
                 .flat_map(|&(rgb, level, _)| {
                     let full = y > 0 && y < H - 1 && (H - 1 - y) * 100 / (H - 2) <= level;
-                    let ink = self::rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+                    let ink = Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
                     let fill = if y == 0 || y == H - 1 { dark } else if full { Some(ink) } else { None };
                     [dark, fill, dark, None]
                 })
@@ -455,16 +430,6 @@ fn mascot_grids_and_icon() {
     assert_eq!(palette_rgb('b'), Some((95, 135, 255)));
     let (w, h, rgba) = icon_rgba();
     assert_eq!((w, h, rgba.len()), (64, 64, 64 * 64 * 4));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn colors_for_256_color_terminals() {
-    assert_eq!(to_256(0, 0, 0), 16);
-    assert_eq!(to_256(255, 255, 255), 231);
-    assert_eq!(to_256(128, 128, 128), 244);
-    assert_eq!(to_256(0, 255, 255), 51);
-    assert_eq!(to_256(255, 0, 255), 201);
 }
 
 #[cfg(target_os = "linux")]
